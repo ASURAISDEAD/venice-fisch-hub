@@ -49,6 +49,11 @@ function Hub:Flag(key, default)
 	return self.Flags[key]
 end
 
+function Hub:SetFlag(key, value)
+	if self.Config then return self.Config:Set(key, value) end
+	self.Flags[key] = value
+end
+
 function Hub:On(signal, fn)
 	local ok, conn = pcall(signal.Connect, signal, fn)
 	if ok then table.insert(self.Connections, conn) return conn end
@@ -65,10 +70,11 @@ end
 function Hub:Spawn(fn)
 	local thread = coroutine.create(fn)
 	local rec = { thread = thread, alive = true }
+	table.insert(self.Threads, rec)
 	task.defer(function()
 		local ok, err = coroutine.resume(thread)
 		if not ok then self:Warn("thread", tostring(err)) end
-		rec.alive = false
+		if coroutine.status(thread) == "dead" then rec.alive = false end
 	end)
 	return rec
 end
@@ -242,9 +248,18 @@ Hub:Define("core/config", function(Hub)
 		end)
 	end
 
+	function C:FlushSoon()
+		if self._flushQueued then return end
+		self._flushQueued = true
+		task.delay(0.4, function()
+			self._flushQueued = false
+			self:Flush()
+		end)
+	end
+
 	function C:Set(key, value)
 		self.Active[key] = value
-		self:Flush()
+		self:FlushSoon()
 	end
 
 	function C:Get(key)
@@ -349,6 +364,7 @@ Hub:Define("modules/util/notify", function(Hub)
 	function N:Stop()
 		self.State = false
 		if self.Gui then self.Gui:Destroy() self.Gui = nil end
+		self.Holder = nil
 	end
 
 	function N:Push(title, text, kind)
@@ -674,7 +690,7 @@ Hub:Define("modules/ui/tabs", function(Hub)
 		self.Window = window
 		self.Rows = {}
 		self.Order = names
-		local theme = window:Theme()
+		local theme = window:GetTheme()
 		local strip = window:TabBar()
 		for _, name in ipairs(names) do
 			local b = Instance.new("TextButton")
@@ -687,7 +703,7 @@ Hub:Define("modules/ui/tabs", function(Hub)
 			b.Text = name
 			b.Parent = strip
 			Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-			local row = { button = b, groups = {} }
+			local row = { button = b, groups = {}, name = name }
 			self.Rows[name] = row
 			b.MouseButton1Click:Connect(function() self:Select(name) end)
 		end
@@ -698,7 +714,7 @@ Hub:Define("modules/ui/tabs", function(Hub)
 		local row = self.Rows[name]
 		if not row then return end
 		self.Active = name
-		local theme = self.Window:Theme()
+		local theme = self.Window:GetTheme()
 		for other, r in pairs(self.Rows) do
 			local on = other == name
 			r.button.BackgroundColor3 = on and Color3.fromRGB(40, 40, 50) or Color3.fromRGB(28, 28, 34)
@@ -733,7 +749,7 @@ Hub:Define("modules/ui/tabs", function(Hub)
 		title.Font = Enum.Font.GothamBold
 		title.TextSize = 11
 		title.TextXAlignment = Enum.TextXAlignment.Left
-		title.TextColor3 = self.Window:Theme().Accent
+		title.TextColor3 = self.Window:GetTheme().Accent
 		title.Text = label:upper()
 		title.Parent = frame
 		local inner = Instance.new("Frame")
@@ -745,7 +761,7 @@ Hub:Define("modules/ui/tabs", function(Hub)
 		innerLayout.Padding = UDim.new(0, 4)
 		innerLayout.Parent = inner
 		table.insert(row.groups, { frame = frame })
-		frame.Visible = false
+		frame.Visible = (self.Active == row.name)
 		return inner
 	end
 
@@ -765,7 +781,7 @@ Hub:Define("modules/ui/window", function(Hub)
 		Accent = Color3.fromRGB(120, 170, 255),
 	}
 
-	function W:Theme() return self.Theme end
+	function W:GetTheme() return self.Theme end
 	function W:Body() return self.Scroll end
 	function W:TabBar() return self.Strip end
 
@@ -777,7 +793,8 @@ Hub:Define("modules/ui/window", function(Hub)
 	end
 
 	function W:Start()
-		if self.State then return end
+		if self.Gui and self.Strip then return end
+		if self.Gui then self:Destroy() end
 		self.State = true
 		self:Build()
 		self:Show(true)
@@ -931,7 +948,7 @@ Hub:Define("modules/ui/window", function(Hub)
 	end
 
 	function W:MakePill()
-		if self.Pill then return end
+		if self.Pill and self.Pill.Parent then return end
 		local pill = Instance.new("TextButton")
 		pill.Size = UDim2.new(0, 30, 0, 30)
 		pill.Position = UDim2.new(0, 12, 0, 90)
@@ -955,7 +972,12 @@ Hub:Define("modules/ui/window", function(Hub)
 	end
 
 	function W:Destroy()
-		if self.Gui then self.Gui:Destroy() self.Gui = nil end
+		if self.Gui then self.Gui:Destroy() end
+		self.Gui = nil
+		self.Frame = nil
+		self.Strip = nil
+		self.Scroll = nil
+		self.Pill = nil
 	end
 
 	Hub.Mods["modules/ui/window"] = W
@@ -1582,7 +1604,6 @@ function Hub:BuildUI()
 	self.UI = win
 
 	tabs:Build(win, { "Main", "Auto", "Sell", "Shop", "Travel", "ESP", "Misc", "Config" })
-	tabs:Select("Main")
 
 	local main = tabs:Group("Session")
 	widgets:Label(main, "fisch hub 1.5.0 — real remotes, no guesses")
@@ -1600,38 +1621,38 @@ function Hub:BuildUI()
 	widgets:Button(main, "Unload", function() self:Unload() end)
 
 	local auto = tabs:Group("Fishing")
-	local afW
-	afW = widgets:Toggle(auto, "Auto fish", false, function() AF:Toggle() end)
+	widgets:Toggle(auto, "Auto fish", false, function() AF:Toggle() end)
 	widgets:Toggle(auto, "Pin bar to fish", self:Flag("af.pin", true), function(on)
-		self:Flag("af.pin", on)
+		self:SetFlag("af.pin", on)
 	end)
 	widgets:Slider(auto, "Cast delay", 0.3, 3, self:Flag("af.castDelay", 0.8), function(v)
-		self:Flag("af.castDelay", v)
+		self:SetFlag("af.castDelay", v)
 	end)
 	widgets:Slider(auto, "Bite timeout", 10, 60, self:Flag("af.castTimeout", 30), function(v)
-		self:Flag("af.castTimeout", v)
+		self:SetFlag("af.castTimeout", v)
 	end)
 	widgets:Toggle(auto, "Big shake button", self:Flag("af.bigButton", true), function(on)
-		self:Flag("af.bigButton", on)
+		self:SetFlag("af.bigButton", on)
 	end)
 
 	local sell = tabs:Group("Selling")
-	local sellW
-	sellW = widgets:Toggle(sell, "Auto sell", false, function() SL:Toggle() end)
+	widgets:Toggle(sell, "Auto sell", false, function() SL:Toggle() end)
 	widgets:Slider(sell, "Interval", 5, 120, self:Flag("sell.interval", 20), function(v)
-		self:Flag("sell.interval", v)
+		self:SetFlag("sell.interval", v)
 	end)
 	widgets:Toggle(sell, "Hold when keep-list fish present", self:Flag("sell.holdKeep", true), function(on)
-		self:Flag("sell.holdKeep", on)
+		self:SetFlag("sell.holdKeep", on)
 	end)
 	widgets:Textbox(sell, "Keep names (comma)", self:Flag("sell.keep", ""), function(v)
-		self:Flag("sell.keep", v)
+		self:SetFlag("sell.keep", v)
 	end)
 
 	local shop = tabs:Group("Rods")
 	widgets:Label(shop, "equipped: " .. SH:Equipped())
 	local rods = SH:Rods()
-	widgets:Dropdown(shop, "Rod", rods, rods[1], function(v) self:Flag("shop.rod", v) end)
+	widgets:Dropdown(shop, "Rod", rods, self:Flag("shop.rod", rods[1]), function(v)
+		self:SetFlag("shop.rod", v)
+	end)
 	widgets:Button(shop, "Equip selected", function()
 		SH:Equip(self:Flag("shop.rod", rods[1]))
 	end)
@@ -1641,8 +1662,12 @@ function Hub:BuildUI()
 	end)
 
 	local travel = tabs:Group("Travel")
-	widgets:Dropdown(travel, "Zone", TP:Names(), "Moosewood", function(v) self:Flag("tp.zone", v) end)
-	widgets:Toggle(travel, "Smooth", self:Flag("tp.lerp", false), function(on) self:Flag("tp.lerp", on) end)
+	widgets:Dropdown(travel, "Zone", TP:Names(), self:Flag("tp.zone", "Moosewood"), function(v)
+		self:SetFlag("tp.zone", v)
+	end)
+	widgets:Toggle(travel, "Smooth", self:Flag("tp.lerp", false), function(on)
+		self:SetFlag("tp.lerp", on)
+	end)
 	widgets:Button(travel, "Go", function() TP:Go(self:Flag("tp.zone", "Moosewood")) end)
 	widgets:Button(travel, "Land under me", function() TP:Land() end)
 
@@ -1650,38 +1675,38 @@ function Hub:BuildUI()
 	widgets:Toggle(esp, "ESP master", false, function() ES:Toggle() end)
 	for cat in pairs(ES.Colours) do
 		widgets:Toggle(esp, cat, self:Flag("esp.on." .. cat, false), function(on)
-			self:Flag("esp.on." .. cat, on)
+			self:SetFlag("esp.on." .. cat, on)
 		end)
 	end
 	widgets:Toggle(esp, "Abundance radar", self:Flag("esp.abundance", false), function(on)
-		self:Flag("esp.abundance", on)
+		self:SetFlag("esp.abundance", on)
 		ES:Abundance(on)
 	end)
 	widgets:Slider(esp, "Refresh", 0.2, 1.5, self:Flag("esp.refresh", 0.4), function(v)
-		self:Flag("esp.refresh", v)
+		self:SetFlag("esp.refresh", v)
 	end)
 
 	local misc = tabs:Group("Movement")
 	widgets:Toggle(misc, "Anti-AFK", true, function(on) MS:AntiAfk(on) end)
 	widgets:Toggle(misc, "Fly", false, function(on) MS:Fly(on) end)
 	widgets:Slider(misc, "Fly speed", 10, 200, self:Flag("misc.flySpeed", 60), function(v)
-		self:Flag("misc.flySpeed", v)
+		self:SetFlag("misc.flySpeed", v)
 	end)
 	widgets:Toggle(misc, "Noclip", false, function(on) MS:Noclip(on) end)
 	widgets:Toggle(misc, "Hide players", false, function(on) MS:HidePlayers(on) end)
 	widgets:Slider(misc, "Walk speed", 16, 200, self:Flag("misc.speed", 16), function(v)
-		self:Flag("misc.speed", v)
+		self:SetFlag("misc.speed", v)
 		MS:Reapply()
 	end)
 	widgets:Slider(misc, "Jump", 50, 300, self:Flag("misc.jump", 50), function(v)
-		self:Flag("misc.jump", v)
+		self:SetFlag("misc.jump", v)
 		MS:Reapply()
 	end)
 
 	local cfg = tabs:Group("Profiles")
 	local profiles = self.Config:List()
-	widgets:Dropdown(cfg, "Profile", profiles, profiles[1] or "default", function(v)
-		self:Flag("cfg.name", v)
+	widgets:Dropdown(cfg, "Profile", profiles, self:Flag("cfg.name", profiles[1] or "default"), function(v)
+		self:SetFlag("cfg.name", v)
 	end)
 	widgets:Button(cfg, "Load", function()
 		local name = self:Flag("cfg.name", "default")
@@ -1692,7 +1717,7 @@ function Hub:BuildUI()
 		self:Notify("Config", "saved", "ok")
 	end)
 	widgets:Textbox(cfg, "Webhook URL", self:Flag("wh.url", ""), function(v)
-		self:Flag("wh.url", v)
+		self:SetFlag("wh.url", v)
 		if v ~= "" then WH:Start() end
 	end)
 	widgets:Button(cfg, "Test webhook", function()
