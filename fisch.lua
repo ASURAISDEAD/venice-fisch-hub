@@ -1,5 +1,5 @@
 --[[ Fisch Hub — single-file release. Build 1.4.2-single
-     Entry: loadstring(game:HttpGet(RAW_URL))()
+     Entry: loadstring(game:HttpGet(https://raw.githubusercontent.com/ASURAISDEAD/venice-fisch-hub/refs/heads/main/fisch.lua))()
      All 17 modules are registered in-process in dependency order.
      Upload as one file. Nothing is fetched at runtime. ]]
 
