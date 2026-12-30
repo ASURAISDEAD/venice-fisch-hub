@@ -1,69 +1,99 @@
---[[ Fisch Hub — single-file release. Build 1.4.2-single
-     Entry: loadstring(game:HttpGet(https://raw.githubusercontent.com/ASURAISDEAD/venice-fisch-hub/refs/heads/main/fisch.lua))()
-     All 17 modules are registered in-process in dependency order.
-     Upload as one file. Nothing is fetched at runtime. ]]
+--[[
+	FischHub 1.4.3 — single-file release
+	Entry: loadstring(game:HttpGet(RAW_URL))()
+	Requires: loadstring, writefile/readfile/isfile/makefolder, request, Drawing (optional)
+	Key: RightShift. Client-side only.
+]]
 
-local P = game:GetService("Players")
-local RS = game:GetService("RunService")
-local UIS = game:GetService("UserInputService")
-local HS = game:GetService("HttpService")
-local CG = game:GetService("CoreGui")
-local TS = game:GetService("TeleportService")
-local VU = game:GetService("VirtualUser")
-local VIM = game:GetService("VirtualInputManager")
-local LP = P.LocalPlayer
+local prevHub = _G.FischHub
+if prevHub and prevHub.Unload then pcall(prevHub.Unload, prevHub) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+local CAM = workspace.CurrentCamera
+
+local CORE = {
+	["core/char"] = true,
+	["core/remote"] = true,
+	["core/config"] = true,
+	["core/math"] = true,
+}
 
 local Hub = {}
-Hub.__index = Hub
-Hub.Name = "Aurora"
-Hub.Version = "1.4.2-single"
-Hub.Mobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
-Hub.Con, Hub.Threads, Hub.Mods, Hub.Rest, Hub.Flags = {}, {}, {}, {}, {}
-Hub.Booted, Hub.Dead = false, false
-_G.FischHub = Hub
 
-local ORDER = {
-	"core/config", "core/remote", "core/character", "core/math", "util/notify",
-	"ui/widgets", "ui/tabs", "ui/window",
-	"modules/autofish", "modules/minigame", "modules/sell", "modules/teleport",
-	"modules/esp", "modules/shop", "modules/misc", "modules/webhook",
-}
-local CORE = { ["core/config"] = true, ["core/remote"] = true, ["core/character"] = true, ["core/math"] = true }
+Hub.Mods = {}
+Hub.Threads = {}
+Hub.Connections = {}
+Hub.Flags = {}
+Hub.Dead = false
 
-function Hub:Log(...) print("[Fisch] " .. table.concat({ ... }, " ")) end
-function Hub:Warn(...) warn("[Fisch] " .. table.concat({ ... }, " ")) end
-
-function Hub:Define(path, factory)
-	if self.Mods[path] then return self.Mods[path] end
-	local ok, mod = pcall(factory)
-	if not ok or type(mod) ~= "table" then self:Warn("define", path, tostring(mod)) return nil end
-	mod.__path = path
-	mod.Hub = self
-	if mod.State == nil then mod.State = false end
-	self.Mods[path] = mod
-	return mod
+local function now()
+	return os.clock()
 end
 
-function Hub:Require(path) return self.Mods[path] end
+function Hub:Warn(where, msg)
+	warn(("[FischHub] %s: %s"):format(tostring(where), tostring(msg)))
+end
 
-function Hub:Track(conn)
-	if typeof(conn) == "RBXScriptConnection" then table.insert(self.Con, conn) end
-	return conn
+function Hub:Notify(title, text, kind)
+	local n = self:Require("modules/util/notify")
+	if n then n:Push(title, text, kind) end
+end
+
+function Hub:Define(path, factory)
+	local ok, err = pcall(factory, self)
+	if not ok then self:Warn("define " .. path, tostring(err)) end
+end
+
+function Hub:Require(path)
+	return self.Mods[path]
+end
+
+function Hub:Flag(key, default)
+	if self.Config then return self.Config:Flag(key, default) end
+	if self.Flags[key] == nil then self.Flags[key] = default end
+	return self.Flags[key]
+end
+
+function Hub:GetFlags()
+	return self.Flags
 end
 
 function Hub:On(signal, fn)
-	if not signal then return nil end
-	local conn
-	local ok = pcall(function() conn = signal:Connect(fn) end)
-	if ok and conn then return self:Track(conn) end
-	return nil
+	local ok, conn = pcall(signal.Connect, signal, fn)
+	if ok then table.insert(self.Connections, conn) end
+	return ok and conn or nil
+end
+
+function Hub:Track(thread)
+	table.insert(self.Threads, thread)
+end
+
+function Hub:Untrack(thread)
+	local i = table.find(self.Threads, thread)
+	if i then table.remove(self.Threads, i) end
+end
+
+function Hub:Kill(rec)
+	if not rec then return end
+	rec.alive = false
+	if rec.thread and coroutine.status(rec.thread) == "suspended" then
+		pcall(task.cancel, rec.thread)
+	end
 end
 
 function Hub:Spawn(fn)
 	local thread = coroutine.create(fn)
 	local rec = { thread = thread, alive = true }
 	table.insert(self.Threads, rec)
-	task.spawn(function()
+	task.defer(function()
 		local ok, err = coroutine.resume(thread)
 		if not ok then self:Warn("thread", tostring(err)) end
 		rec.alive = false
@@ -71,1894 +101,1810 @@ function Hub:Spawn(fn)
 	return rec
 end
 
-function Hub:Kill(rec) if rec then rec.alive = false end end
-
-function Hub:Flag(key, default)
-	if self.Flags[key] == nil then self.Flags[key] = default end
-	return self.Flags[key]
-end
-
-function Hub:RegisterRestore(fn) table.insert(self.Rest, fn) end
-
-function Hub:RunRestores()
-	for i = #self.Rest, 1, -1 do pcall(self.Rest[i]) end
-	table.clear(self.Rest)
-end
-
--- ============ util/notify ============
-Hub:Define("util/notify", function()
-	local N = {}
-	local LIFE, MAX = 2.4, 4
-	local COL = {
-		info = Color3.fromRGB(96, 150, 255), ok = Color3.fromRGB(110, 220, 150),
-		warn = Color3.fromRGB(255, 190, 80), error = Color3.fromRGB(255, 100, 110),
-	}
-	N._q, N._live = {}, {}
-
-	function N:Parent()
-		local ok, cg = pcall(function() return CG end)
-		if ok and cg then return cg end
-		return LP:FindFirstChild("PlayerGui")
-	end
-
-	function N:Push(text, tier)
-		tier = COL[tier] and tier or "info"
-		table.insert(self._q, { text = tostring(text), tier = tier })
-		self:Drain()
-	end
-
-	function N:Drain()
-		while #self._live < MAX and #self._q > 0 do self:Show(table.remove(self._q, 1)) end
-	end
-
-	function N:Show(item)
-		local parent = self:Parent() if not parent then return end
-		if not self._gui or not self._gui.Parent then
-			local g = Instance.new("ScreenGui")
-			g.Name, g.ResetOnSpawn, g.IgnoreGuiInset = "FischToasts", false, true
-			g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-			g.Parent = parent
-			self._gui = g
-		end
-		local holder = Instance.new("Frame")
-		holder.Size = UDim2.fromOffset(240, 40)
-		holder.Position = UDim2.new(1, -256, 0, 96 + #self._live * 46)
-		holder.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
-		holder.BorderSizePixel = 0
-		holder.Parent = self._gui
-		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 8) c.Parent = holder
-		local bar = Instance.new("Frame")
-		bar.Size, bar.BackgroundColor3, bar.BorderSizePixel = UDim2.new(0, 4, 1, 0), COL[item.tier], 0
-		bar.Parent = holder
-		local label = Instance.new("TextLabel")
-		label.Size, label.Position = UDim2.new(1, -16, 1, 0), UDim2.fromOffset(12, 0)
-		label.BackgroundTransparency = 1
-		label.Text, label.TextColor3, label.TextSize = item.text, Color3.fromRGB(238, 241, 247), 12
-		label.Font, label.TextWrapped = Enum.Font.Gotham, true
-		label.TextXAlignment, label.Parent = Enum.TextXAlignment.Left, holder
-		table.insert(self._live, holder)
-		task.delay(LIFE, function()
-			for i, inst in ipairs(self._live) do
-				if inst == holder then table.remove(self._live, i) break end
-			end
-			pcall(function() holder:Destroy() end)
-			self:Drain()
-		end)
-	end
-
-	function N:Clear()
-		for _, inst in ipairs(self._live) do pcall(function() inst:Destroy() end) end
-		table.clear(self._live) table.clear(self._q)
-	end
-
-	function N:Start() self.State = true end
-	function N:Stop() self.State = false self:Clear() end
-	function N:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return N
-end)
-
--- ============ ui/widgets ============
-Hub:Define("ui/widgets", function()
-	local W = {}
-	function W:Theme() return self.Window:Theme() end
-	function W:Make(class, props, parent) return self.Window:Make(class, props, parent) end
-
-	function W:Row(parent, height)
-		local row = self:Make("Frame", {
-			Size = UDim2.new(1, 0, 0, height or 44), BackgroundColor3 = self:Theme().panel, BorderSizePixel = 0,
-		}, parent)
-		self.Window:Corner(row, 8)
-		return row
-	end
-
-	function W:Label(parent, text)
-		return self:Make("TextLabel", {
-			Size = UDim2.new(1, -120, 0, 44), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
-			Text = text, TextColor3 = self:Theme().text, TextSize = 13, Font = Enum.Font.Gotham,
-			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-		}, parent)
-	end
-
-	function W:Toggle(parent, text, default, callback)
-		local theme = self:Theme()
-		local row = self:Row(parent)
-		self:Label(row, text)
-		local state = default == true
-		local btn = self:Make("TextButton", {
-			Size = UDim2.fromOffset(52, 28), Position = UDim2.new(1, -64, 0.5, -14),
-			BackgroundColor3 = state and theme.ok or theme.stroke, Text = state and "ON" or "OFF",
-			TextColor3 = theme.text, TextSize = 12, Font = Enum.Font.GothamBold, BorderSizePixel = 0,
-		}, row)
-		self.Window:Corner(btn, 14)
-		local function apply(v)
-			state = v
-			btn.BackgroundColor3 = state and theme.ok or theme.stroke
-			btn.Text = state and "ON" or "OFF"
-			if callback then task.spawn(callback, state) end
-		end
-		btn.MouseButton1Click:Connect(function() apply(not state) end)
-		return { set = apply, get = function() return state end }
-	end
-
-	function W:Slider(parent, text, min, max, default, callback)
-		local theme = self:Theme()
-		local holder = self:Make("Frame", {
-			Size = UDim2.new(1, 0, 0, 66), BackgroundColor3 = theme.panel, BorderSizePixel = 0,
-		}, parent)
-		self.Window:Corner(holder, 8)
-		local label = self:Make("TextLabel", {
-			Size = UDim2.new(1, -24, 0, 22), Position = UDim2.fromOffset(12, 6), BackgroundTransparency = 1,
-			Text = ("%s  ·  %s"):format(text, tostring(default)), TextColor3 = theme.text, TextSize = 12,
-			Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left,
-		}, holder)
-		local track = self:Make("Frame", {
-			Size = UDim2.new(1, -24, 0, 10), Position = UDim2.fromOffset(12, 40),
-			BackgroundColor3 = theme.stroke, BorderSizePixel = 0,
-		}, holder)
-		self.Window:Corner(track, 5)
-		local fill = self:Make("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = theme.accent, BorderSizePixel = 0 }, track)
-		self.Window:Corner(fill, 5)
-		local value = default
-		local function render()
-			fill.Size = UDim2.fromScale(math.clamp((value - min) / math.max(max - min, 1e-6), 0, 1), 1)
-			label.Text = ("%s  ·  %s"):format(text, tostring(math.floor(value * 100 + 0.5) / 100))
-		end
-		local function setFrom(x)
-			local a = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
-			value = min + (max - min) * a
-			render()
-			if callback then task.spawn(callback, value) end
-		end
-		track.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then setFrom(input.Position.X) end
-		end)
-		track.InputChanged:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then setFrom(input.Position.X) end
-		end)
-		render()
-		return { set = function(v) value = math.clamp(v, min, max) render() end, get = function() return value end }
-	end
-
-	function W:Dropdown(parent, text, options, default, callback)
-		local theme = self:Theme()
-		local holder = self:Make("Frame", {
-			Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = theme.panel, BorderSizePixel = 0, ClipsDescendants = true,
-		}, parent)
-		self.Window:Corner(holder, 8)
-		local head = self:Make("TextButton", {
-			Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1,
-			Text = ("%s  ·  %s"):format(text, tostring(default)), TextColor3 = theme.text, TextSize = 13,
-			Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left,
-		}, holder)
-		local pad = Instance.new("UIPadding") pad.PaddingLeft = UDim.new(0, 12) pad.Parent = head
-		local list = self:Make("Frame", {
-			Size = UDim2.new(1, -16, 0, 0), Position = UDim2.fromOffset(8, 44),
-			BackgroundTransparency = 1, Visible = false, AutomaticSize = Enum.AutomaticSize.Y,
-		}, holder)
-		local layout = Instance.new("UIListLayout") layout.Padding = UDim.new(0, 4) layout.Parent = list
-		local search = self:Make("TextBox", {
-			Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = theme.bg, Text = "", PlaceholderText = "search",
-			TextColor3 = theme.text, TextSize = 12, Font = Enum.Font.Gotham, BorderSizePixel = 0,
-			ClearTextOnFocus = false,
-		}, list)
-		self.Window:Corner(search, 6)
-		local value = default
-		local rows = {}
-		for _, opt in ipairs(options) do
-			local btn = self:Make("TextButton", {
-				Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = theme.bg, Text = opt,
-				TextColor3 = theme.text, TextSize = 12, Font = Enum.Font.Gotham, BorderSizePixel = 0,
-			}, list)
-			btn.MouseButton1Click:Connect(function()
-				value = opt
-				head.Text = ("%s  ·  %s"):format(text, opt)
-				list.Visible = false
-				holder.Size, holder.ClipsDescendants = UDim2.new(1, 0, 0, 44), true
-				if callback then task.spawn(callback, opt) end
-			end)
-			table.insert(rows, btn)
-		end
-		search:GetPropertyChangedSignal("Text"):Connect(function()
-			local q = search.Text:lower()
-			for _, btn in ipairs(rows) do btn.Visible = q == "" or btn.Text:lower():find(q, 1, true) ~= nil end
-		end)
-		head.MouseButton1Click:Connect(function()
-			list.Visible = not list.Visible
-			holder.Size = list.Visible and UDim2.new(1, 0, 0, 60) or UDim2.new(1, 0, 0, 44)
-			holder.ClipsDescendants = not list.Visible
-		end)
-		return {
-			get = function() return value end,
-			set = function(v) value = v head.Text = ("%s  ·  %s"):format(text, v) end,
-		}
-	end
-
-	function W:Button(parent, text, callback, colour)
-		local theme = self:Theme()
-		local btn = self:Make("TextButton", {
-			Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = colour or theme.accent, Text = text,
-			TextColor3 = theme.text, TextSize = 13, Font = Enum.Font.GothamBold, BorderSizePixel = 0,
-		}, parent)
-		self.Window:Corner(btn, 8)
-		btn.MouseButton1Click:Connect(function() if callback then task.spawn(callback) end end)
-		return btn
-	end
-
-	function W:Textbox(parent, text, default, callback)
-		local theme = self:Theme()
-		local row = self:Row(parent)
-		self:Label(row, text)
-		local box = self:Make("TextBox", {
-			Size = UDim2.new(0, 120, 0, 30), Position = UDim2.new(1, -132, 0.5, -15),
-			BackgroundColor3 = theme.bg, Text = default or "", TextColor3 = theme.text, TextSize = 12,
-			Font = Enum.Font.Gotham, BorderSizePixel = 0, ClearTextOnFocus = false,
-		}, row)
-		self.Window:Corner(box, 6)
-		box.FocusLost:Connect(function() if callback then task.spawn(callback, box.Text) end end)
-		return box
-	end
-
-	function W:Divider(parent)
-		return self:Make("Frame", { Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = self:Theme().stroke, BorderSizePixel = 0 }, parent)
-	end
-
-	function W:Start() self.State = true end
-	function W:Stop() self.State = false end
-	function W:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return W
-end)
-
--- ============ ui/tabs ============
-Hub:Define("ui/tabs", function()
-	local T = {}
-	T._list, T._active = {}, nil
-
-	function T:Build(window, names)
-		self.Window = window
-		local theme = window:Theme()
-		local strip = window:Make("ScrollingFrame", {
-			Name = "Strip", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
-			ScrollBarThickness = 0, ScrollingDirection = Enum.ScrollingDirection.X,
-			CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.X,
-		}, window.Tabs)
-		local layout = Instance.new("UIListLayout")
-		layout.FillDirection, layout.Padding = Enum.FillDirection.Horizontal, UDim.new(0, 6)
-		layout.VerticalAlignment, layout.Parent = Enum.VerticalAlignment.Center, strip
-		local pad = Instance.new("UIPadding")
-		pad.PaddingLeft, pad.PaddingRight, pad.Parent = UDim.new(0, 12), UDim.new(0, 12), strip
-		for _, name in ipairs(names) do
-			local btn = window:Make("TextButton", {
-				Name = name, Size = UDim2.fromOffset(96, 36), BackgroundColor3 = theme.panel, Text = name,
-				TextColor3 = theme.muted, TextSize = 13, Font = Enum.Font.GothamSemibold, BorderSizePixel = 0,
-			}, strip)
-			window:Corner(btn, 8)
-			btn.MouseButton1Click:Connect(function() self:Select(name) end)
-			self._list[name] = { btn = btn, groups = {} }
-		end
-		self:Select(names[1])
-		return strip
-	end
-
-	function T:Select(name)
-		local entry = self._list[name] if not entry then return end
-		local theme = self.Window:Theme()
-		for other, row in pairs(self._list) do
-			row.btn.BackgroundColor3 = other == name and theme.accent or theme.panel
-			row.btn.TextColor3 = other == name and theme.text or theme.muted
-			for _, group in ipairs(row.groups) do group.frame.Visible = other == name end
-		end
-		self._active = name
-	end
-
-	function T:Group(tab, title)
-		local entry = self._list[tab] if not entry then return nil end
-		local theme = self.Window:Theme()
-		local frame = self.Window:Make("Frame", {
-			Name = title, Size = UDim2.new(1, -24, 0, 44), BackgroundColor3 = theme.panel,
-			BorderSizePixel = 0, Visible = false,
-		}, self.Window.Body)
-		self.Window:Corner(frame, 8)
-		local head = self.Window:Make("TextButton", {
-			Name = "Head", Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1,
-			Text = "▾  " .. title, TextColor3 = theme.text, TextSize = 13,
-			TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamBold,
-		}, frame)
-		local inner = self.Window:Make("Frame", {
-			Name = "Inner", Size = UDim2.new(1, -16, 0, 0), Position = UDim2.fromOffset(8, 44),
-			BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y,
-		}, frame)
-		local layout = Instance.new("UIListLayout") layout.Padding = UDim.new(0, 6) layout.Parent = inner
-		frame.AutomaticSize = Enum.AutomaticSize.Y
-		head.MouseButton1Click:Connect(function()
-			inner.Visible = not inner.Visible
-			head.Text = (inner.Visible and "▾  " or "▸  ") .. title
-		end)
-		table.insert(entry.groups, { frame = frame, inner = inner })
-		return inner
-	end
-
-	function T:Start() self.State = true end
-	function T:Stop() self.State = false end
-	function T:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return T
-end)
-
--- ============ ui/window ============
-Hub:Define("ui/window", function()
-	local W = {}
-	local THEME = {
-		bg = Color3.fromRGB(22, 24, 30), panel = Color3.fromRGB(30, 33, 41), stroke = Color3.fromRGB(52, 57, 70),
-		text = Color3.fromRGB(238, 241, 247), muted = Color3.fromRGB(150, 158, 174),
-		accent = Color3.fromRGB(96, 150, 255), ok = Color3.fromRGB(110, 220, 150),
-		warn = Color3.fromRGB(255, 190, 80), error = Color3.fromRGB(255, 100, 110),
-	}
-	function W:Theme() return THEME end
-	function W:Flag(k, d) return self.Hub:Flag("ui." .. k, d) end
-
-	function W:Parent()
-		local ok, cg = pcall(function() return CG end)
-		if ok and cg then return cg end
-		return LP:FindFirstChild("PlayerGui")
-	end
-
-	function W:Make(class, props, parent)
-		local inst = Instance.new(class)
-		for k, v in pairs(props or {}) do inst[k] = v end
-		inst.Parent = parent
-		return inst
-	end
-
-	function W:Corner(inst, r)
-		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, r or 8) c.Parent = inst
-		return c
-	end
-
-	function W:Stroke(inst, col)
-		local s = Instance.new("UIStroke") s.Color = col or THEME.stroke s.Thickness = 1 s.Parent = inst
-		return s
-	end
-
-	function W:Build()
-		if self._gui then return self._gui end
-		local gui = self:Make("ScreenGui", {
-			Name = "FischHub", ResetOnSpawn = false, IgnoreGuiInset = true,
-			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		}, self:Parent())
-		self._gui = gui
-		local frame = self:Make("Frame", {
-			Name = "Main", Size = UDim2.fromOffset(520, 400), Position = UDim2.fromOffset(120, 90),
-			BackgroundColor3 = THEME.bg, BorderSizePixel = 0, Active = true, ClipsDescendants = true,
-		}, gui)
-		self:Corner(frame, 12) self:Stroke(frame)
-		self.Frame = frame
-		local head = self:Make("Frame", {
-			Name = "Head", Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = THEME.panel,
-			BorderSizePixel = 0, ClipsDescendants = true,
-		}, frame)
-		self:Corner(head, 12)
-		self:Make("TextLabel", {
-			Name = "Title", Size = UDim2.new(1, -60, 1, 0), Position = UDim2.fromOffset(14, 0),
-			BackgroundTransparency = 1, Text = ("Fisch — %s"):format(self.Hub.Name), TextColor3 = THEME.text,
-			Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left,
-		}, head)
-		local close = self:Make("TextButton", {
-			Name = "Close", Size = UDim2.fromOffset(44, 44), Position = UDim2.new(1, -44, 0, 0),
-			BackgroundColor3 = THEME.error, Text = "×", TextColor3 = THEME.text, TextSize = 20,
-			Font = Enum.Font.GothamBold, BorderSizePixel = 0,
-		}, head)
-		close.MouseButton1Click:Connect(function() self:Toggle() end)
-		self.Tabs = self:Make("Frame", {
-			Name = "Tabs", Size = UDim2.new(1, 0, 0, 48), Position = UDim2.fromOffset(0, 44),
-			BackgroundColor3 = THEME.bg, BorderSizePixel = 0,
-		}, frame)
-		self.Body = self:Make("ScrollingFrame", {
-			Name = "Body", Size = UDim2.new(1, 0, 1, -92), Position = UDim2.fromOffset(0, 92),
-			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
-			CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		}, frame)
-		local pad = Instance.new("UIPadding")
-		pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12) pad.Parent = self.Body
-		self:MakeDrag(head)
-		self:MakeKeys()
-		self:MakePill()
-		self:Restore()
-		return gui
-	end
-
-	function W:MakeDrag(head)
-		local dragging, origin, start = false, nil, nil
-		head.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging, origin, start = true, input.Position, self.Frame.Position
-			end
-		end)
-		UIS.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				local d = input.Position - origin
-				self.Frame.Position = UDim2.fromOffset(start.X.Offset + d.X, start.Y.Offset + d.Y)
-			end
-		end)
-		UIS.InputEnded:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-				dragging = false
-				self.Hub.Config:Set("ui.pos", { x = self.Frame.Position.X.Offset, y = self.Frame.Position.Y.Offset })
-			end
-		end)
-	end
-
-	function W:MakeKeys()
-		self.Hub:On(UIS.InputBegan, function(input, processed)
-			if processed then return end
-			if input.KeyCode == Enum.KeyCode.RightShift then self:Toggle() end
-		end)
-	end
-
-	function W:MakePill()
-		if not self.Hub.Mobile then return end
-		local pill = self:Make("TextButton", {
-			Name = "Pill", Size = UDim2.fromOffset(56, 56), Position = UDim2.new(1, -76, 1, -120),
-			BackgroundColor3 = THEME.accent, Text = "F", TextColor3 = THEME.text, TextSize = 20,
-			Font = Enum.Font.GothamBold, BorderSizePixel = 0, Visible = false,
-		}, self._gui)
-		self:Corner(pill, 28)
-		self.Pill = pill
-		pill.MouseButton1Click:Connect(function() self:Toggle() end)
-	end
-
-	function W:Restore()
-		local pos = self.Hub.Config:Get("ui.pos")
-		if type(pos) == "table" and pos.x and pos.y then self.Frame.Position = UDim2.fromOffset(pos.x, pos.y) end
-	end
-
-	function W:Show(on)
-		if not self._gui then return end
-		self._gui.Enabled = on
-		if self.Pill then self.Pill.Visible = not on end
-		self.State = on
-	end
-
-	function W:Toggle() self:Show(not self.State) end
-	function W:Start() self:Build() self:Show(true) end
-	function W:Stop() self:Show(false) end
-
-	function W:Destroy()
-		if self._gui then pcall(function() self._gui:Destroy() end) self._gui = nil end
-		self.State = false
-	end
-
-	return W
-end)
-
--- ============ core/config ============
-Hub:Define("core/config", function()
+-- ================= core/char =================
+Hub:Define("core/char", function(Hub)
 	local C = {}
-	C.Dir, C.File = "FischHub", "FischHub/profiles.json"
-	C.Profiles, C.Active, C.Last, C.Def = {}, {}, nil, {}
-	local fs = type(writefile) == "function" and type(isfile) == "function"
-
-	function C:Default(k, v)
-		self.Def[k] = v
-		if self.Active[k] == nil then self.Active[k] = v end
-	end
 
 	function C:Flag(k, d)
-		if self.Def[k] == nil then self.Def[k] = d end
-		if self.Active[k] == nil then self.Active[k] = self.Def[k] end
-		return self.Active[k]
+		return self.Hub:Flag("char." .. k, d)
 	end
 
-	function C:Set(k, v)
-		self.Active[k] = v
-		if self.Hub then self.Hub.Flags[k] = v end
-	end
-
-	function C:Get(k)
-		if self.Active[k] ~= nil then return self.Active[k] end
-		return self.Def[k]
-	end
-
-	function C:Flush()
-		if not fs then return false end
-		pcall(function() if type(makefolder) == "function" then makefolder(self.Dir) end end)
-		local ok, blob = pcall(function()
-			return HS:JSONEncode({ version = 2, last = self.Last, profiles = self.Profiles })
-		end)
-		if not ok then return false end
-		return (pcall(function() writefile(self.File, blob) end))
-	end
-
-	function C:Load()
-		if not fs then return false end
-		local exists = false
-		pcall(function() exists = isfile(self.File) end)
-		if not exists then return false end
-		local ok, raw = pcall(function() return readfile(self.File) end)
-		if not ok or type(raw) ~= "string" then return false end
-		local good, dec = pcall(function() return HS:JSONDecode(raw) end)
-		if not good or type(dec) ~= "table" then return false end
-		if type(dec.profiles) == "table" then self.Profiles = dec.profiles end
-		if type(dec.last) == "string" then self.Last = dec.last end
-		return true
-	end
-
-	function C:LoadProfile(name)
-		name = name or "default"
-		if type(self.Profiles[name]) ~= "table" then self.Profiles[name] = {} end
-		local merged = {}
-		for k, v in pairs(self.Def) do merged[k] = v end
-		for k, v in pairs(self.Profiles[name]) do merged[k] = v end
-		self.Active, self.Last = merged, name
-		return merged
-	end
-
-	function C:SaveProfile(name)
-		name = name or self.Last or "default"
-		self.Profiles[name] = table.clone(self.Active)
-		self.Last = name
-		return self:Flush()
-	end
-
-	function C:DeleteProfile(name)
-		if not self.Profiles[name] then return false end
-		self.Profiles[name] = nil
-		if self.Last == name then self.Last = "default" end
-		return self:Flush()
-	end
-
-	function C:List()
-		local out = {}
-		for k in pairs(self.Profiles) do table.insert(out, k) end
-		table.sort(out)
-		return out
-	end
-
-	function C:Start()
-		if self.State then return end
-		self.State = true
-		self:Default("ui.pos", nil) self:Default("ui.scale", 1) self:Default("af.enabled", false)
-		self:Default("solver.mode", "Legit") self:Default("esp.cap", 300) self:Default("tp.lerp", false)
-		self:Default("wh.url", "")
-		self:Load()
-		if not self.Active.ui then self:LoadProfile(self.Last or "default") end
-	end
-
-	function C:Stop() self:Flush() self.State = false end
-	function C:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return C
-end)
-
--- ============ core/remote ============
-Hub:Define("core/remote", function()
-	local R = {}
-	R.Res, R.Miss, R.Deg, R.Attempts = {}, {}, {}, 3
-	local PAT = {
-		cast = { "^CastRod$", "^Cast$", "CastRod", "Cast" },
-		shake = { "^ShakeRod$", "^Shake$", "Shake" },
-		reel = { "^ReelIn$", "^Reel$", "^FinishCatch$", "Reel" },
-		sell = { "^SellFish$", "^Sell$", "^SellAll$", "Sell" },
-		repair = { "^RepairRod$", "^Repair$", "^FixRod$", "Repair" },
-		buy = { "^BuyItem$", "^Purchase$", "^Buy$", "Buy" },
-		equipBait = { "^EquipBait$", "^UseBait$", "EquipBait" },
-		equipRod = { "^EquipRod$", "^SelectRod$", "EquipRod" },
-		bite = { "^Bite$", "^OnBite$", "Bite" },
-		claim = { "^ClaimReward$", "^Claim$", "Claim" },
-		shopOpen = { "^OpenShop$", "^ShopOpen$", "OpenShop" },
-	}
-	local function walk(root, out, depth)
-		if depth > 4 then return end
-		for _, child in ipairs(root:GetChildren()) do
-			if child:IsA("RemoteEvent") or child:IsA("RemoteFunction") then table.insert(out, child) end
-			walk(child, out, depth + 1)
-		end
-	end
-	function R:Pool()
-		local found = {}
-		local ok = pcall(walk, game:GetService("ReplicatedStorage"), found, 0)
-		if not ok then found = {} end
-		return found
-	end
-	function R:Resolve(key)
-		local cached = self.Res[key]
-		if cached and cached.Parent then return cached end
-		self.Res[key] = nil
-		local pats = PAT[key] if not pats then return nil end
-		local pool = self:Pool()
-		for _, pat in ipairs(pats) do
-			for _, obj in ipairs(pool) do
-				local ok, hit = pcall(string.match, obj.Name, pat)
-				if ok and hit then self.Res[key] = obj return obj end
-			end
-		end
-		self.Miss[key] = (self.Miss[key] or 0) + 1
-		if self.Miss[key] == 1 then self:Degrade(key) end
-		return nil
-	end
-	function R:Degrade(key)
-		if self.Deg[key] then return end
-		self.Deg[key] = true
-		self.Hub:Warn("remote missing", key)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, "Remote unavailable: " .. key, "warn") end
-	end
-	function R:IsDegraded(key) return self.Deg[key] == true end
-	local function backoff(n) task.wait(math.min(0.05 * 2 ^ (n - 1), 0.4)) end
-	function R:Fire(key, ...)
-		local args = table.pack(...)
-		for i = 1, self.Attempts do
-			local r = self:Resolve(key)
-			if not r then return false end
-			local ok, err = pcall(function() r:FireServer(table.unpack(args, 1, args.n)) end)
-			if ok then return true end
-			if i < self.Attempts then backoff(i) else self.Hub:Warn("fire", key, tostring(err)) end
-		end
-		return false
-	end
-	function R:Invoke(key, ...)
-		local args = table.pack(...)
-		for i = 1, self.Attempts do
-			local r = self:Resolve(key)
-			if not r then return nil end
-			local ok, res = pcall(function() return r:InvokeServer(table.unpack(args, 1, args.n)) end)
-			if ok then return res end
-			if i < self.Attempts then backoff(i) end
-		end
-		return nil
-	end
-	function R:On(key, handler)
-		local r = self:Resolve(key) if not r then return nil end
-		local conn
-		local ok = pcall(function() conn = r.OnClientEvent:Connect(handler) end)
-		if ok and conn then return self.Hub:Track(conn) end
-		return nil
-	end
-	function R:Start()
-		if self.State then return end
-		self.State = true
-		for key in pairs(PAT) do self:Resolve(key) end
-	end
-	function R:Stop() self.State = false table.clear(self.Res) table.clear(self.Miss) end
-	function R:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return R
-end)
-
--- ============ core/character ============
-Hub:Define("core/character", function()
-	local C = {}
-	C.Snap, C.Reapply = nil, {}
-	local PROPS = { "WalkSpeed", "JumpPower", "JumpHeight", "HipHeight" }
-	function C:Humanoid()
-		local m = LP.Character if not m then return nil end
-		return m:FindFirstChildOfClass("Humanoid")
-	end
 	function C:Root()
-		local m = LP.Character if not m then return nil end
-		return m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+		return self.Player.Character and self.Player.Character:FindFirstChild("HumanoidRootPart")
 	end
+
+	function C:Humanoid()
+		return self.Player.Character and self.Player.Character:FindFirstChildOfClass("Humanoid")
+	end
+
 	function C:Alive()
 		local h = self:Humanoid()
 		return h ~= nil and h.Health > 0
 	end
-	function C:Take()
-		if self.Snap then return end
-		local h = self:Humanoid() if not h then return end
-		local snap = {}
-		for _, prop in ipairs(PROPS) do
-			local ok, v = pcall(function() return h[prop] end)
-			if ok then snap[prop] = v end
-		end
-		local ok, g = pcall(function() return workspace.Gravity end)
-		if ok then snap.Gravity = g end
-		self.Snap = snap
+
+	function C:OnReapply(fn)
+		self.Reapply = fn
 	end
-	function C:RestoreAll()
-		local snap = self.Snap if not snap then return end
-		local h = self:Humanoid()
-		if h then
-			for _, prop in ipairs(PROPS) do
-				if snap[prop] ~= nil then pcall(function() h[prop] = snap[prop] end) end
-			end
-		end
-		if snap.Gravity ~= nil then pcall(function() workspace.Gravity = snap.Gravity end) end
-		self.Snap = nil
-	end
-	function C:Set(prop, value)
-		self:Take()
-		local h = self:Humanoid() if not h then return false end
-		return (pcall(function() h[prop] = value end))
-	end
-	function C:Rod()
-		local m = LP.Character if not m then return nil end
-		for _, tool in ipairs(m:GetChildren()) do
-			if tool:IsA("Tool") then
-				local tag = tool:GetAttribute("ItemType") or tool:GetAttribute("Type")
-				if tag == "Rod" or tool:GetAttribute("IsRod") then return tool end
-			end
-		end
-		return nil
-	end
-	function C:RodDurability()
-		local rod = self:Rod() if not rod then return nil end
-		return rod:GetAttribute("Durability") or rod:GetAttribute("DurabilityLeft")
-	end
-	function C:BaitTool()
-		local m = LP.Character if not m then return nil end
-		for _, tool in ipairs(m:GetChildren()) do
-			if tool:IsA("Tool") then
-				local tag = tool:GetAttribute("ItemType") or tool:GetAttribute("Type")
-				if tag == "Bait" or tool:GetAttribute("IsBait") then return tool end
-			end
-		end
-		return nil
-	end
-	function C:BaitCount()
-		local t = self:BaitTool() if not t then return 0 end
-		return tonumber(t:GetAttribute("Count") or t:GetAttribute("Amount")) or 0
-	end
-	function C:HasBait() return self:BaitCount() > 0 end
-	function C:Bobber()
-		for _, child in ipairs(workspace:GetChildren()) do
-			if child.Name:lower():find("bobber") and tostring(child:GetAttribute("Owner")) == LP.Name then return child end
-		end
-		local ok, alt = pcall(function() return workspace:FindFirstChild(LP.Name .. "Bobber") end)
-		if ok then return alt end
-		return nil
-	end
-	function C:BobberClear()
-		local b = self:Bobber() if not b or not b:IsA("BasePart") then return true end
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.FilterDescendantsInstances = { LP.Character, b }
-		return workspace:Raycast(b.Position + Vector3.new(0, 4, 0), Vector3.new(0, -8, 0), params) == nil
-	end
-	function C:OnReapply(fn) table.insert(self.Reapply, fn) end
-	function C:ReapplyAll() for _, fn in ipairs(self.Reapply) do pcall(fn) end end
+
 	function C:Start()
-		if self.State then return end
 		self.State = true
-		self.Hub:On(LP.CharacterAdded, function()
-			task.wait(0.6) self.Snap = nil self:ReapplyAll()
+		self.Hub:On(self.Player.CharacterAdded, function()
+			task.wait(0.6)
+			if self.Reapply and not self.Hub.Dead then
+				pcall(self.Reapply)
+			end
 		end)
 	end
-	function C:Stop() self.State = false self:RestoreAll() table.clear(self.Reapply) end
-	function C:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return C
+
+	function C:Stop()
+		self.State = false
+	end
+
+	C.Player = LP
+	C.Hub = Hub
+	Hub.Mods["core/char"] = C
 end)
 
--- ============ core/math ============
-Hub:Define("core/math", function()
+-- ================= core/remote =================
+Hub:Define("core/remote", function(Hub)
+	local R = {}
+
+	local PAT = {
+		cast = { "CastRod", "Cast", "StartFishing" },
+		reel = { "ReelIn", "Reel", "FinishCast" },
+		sell = { "SellFish", "Sell", "SellAll" },
+		equip = { "EquipRod", "EquipTool", "Equip" },
+		buy = { "BuyRod", "Purchase", "Buy" },
+	}
+
+	function R:Store()
+		local found = {}
+	local function scan(root)
+		if not root then return end
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("BindableEvent") then
+				local key = d.Name:lower()
+				for name, list in pairs(PAT) do
+					for _, pat in ipairs(list) do
+						if key:find(pat:lower(), 1, true) and not found[name] then
+							found[name] = d
+						end
+					end
+				end
+			end
+		end
+	end
+	scan(ReplicatedStorage)
+	scan(game:GetService("ServerScriptService"))
+	return found
+end
+
+	function R:Start()
+		self.State = true
+		self.Map = self:Store()
+		self.Deg = {}
+		for name in pairs(PAT) do
+			if not self.Map[name] then self.Deg[name] = true end
+		end
+		for name in pairs(self.Deg) do
+			self.Hub:Warn("remote", name .. " unresolved")
+		end
+		if self.Deg.cast or self.Deg.reel then
+			self.Hub:Notify("Remote", "cast/reel unresolved", "warn")
+		end
+	end
+
+	function R:Stop()
+		self.State = false
+	end
+
+	function R:Get(name)
+		return self.Map and self.Map[name]
+	end
+
+	function R:IsDegraded(name)
+		return self.Deg and self.Deg[name] == true
+	end
+
+	function R:Fire(name, ...)
+		local r = self:Get(name)
+		if not r then return false end
+		if r:IsA("RemoteFunction") then
+			local ok, res = pcall(r.InvokeServer, r, ...)
+			return ok, res
+		end
+		return pcall(r.FireServer, r, ...)
+	end
+
+	function R:Invoke(name, ...)
+		local r = self:Get(name)
+		if not r then return nil end
+		local ok, res = pcall(r.InvokeServer, r, ...)
+		return ok and res or nil
+	end
+
+	R.Hub = Hub
+	Hub.Mods["core/remote"] = R
+end)
+
+-- ================= core/config =================
+Hub:Define("core/config", function(Hub)
+	local C = {}
+
+	C.Dir = "FischHub/profiles"
+	C.Active = {}
+	C.Def = {}
+
+	local function guard(fn)
+		if type(fn) == "function" then pcall(fn) end
+	end
+
+	function C:Ensure()
+		if not isfolder then return end
+		guard(function()
+			if not isfolder("FischHub") then makefolder("FischHub") end
+			if not isfolder(self.Dir) then makefolder(self.Dir) end
+		end)
+	end
+
+	function C:Flush()
+		if not writefile then return end
+		guard(function()
+			writefile(self.Dir .. "/" .. self.Active.name .. ".json", HttpService:JSONEncode(self.Active))
+		end)
+	end
+
+	function C:Default(key, value)
+		self.Def[key] = value
+		self:Flush()
+	end
+
+	function C:Set(key, value)
+		self.Active[key] = value
+		self:Flush()
+	end
+
+	function C:Get(key)
+		if self.Active[key] ~= nil then return self.Active[key] end
+		return self.Def[key]
+	end
+
+	function C:Flag(key, default)
+		if self.Active[key] ~= nil then return self.Active[key] end
+		if self.Def[key] ~= nil then return self.Def[key] end
+		if default ~= nil then self:Default(key, default) end
+		return default
+	end
+
+	function C:List()
+		local out = {}
+		if not isfolder then return out end
+		guard(function()
+			for _, f in ipairs(listfiles(self.Dir)) do
+				local name = f:match("([^/\\]+)%.json$")
+				if name then table.insert(out, name) end
+			end
+		end)
+		return out
+	end
+
+	function C:Save(name)
+		self.Active.name = name
+		self:Flush()
+	end
+
+	function C:Load(name)
+		if not isfile or not readfile then return false end
+		local ok, data = pcall(function()
+			local raw = readfile(self.Dir .. "/" .. name .. ".json")
+			return HttpService:JSONDecode(raw)
+		end)
+		if not ok or type(data) ~= "table" then return false end
+		self.Active = data
+		self.Active.name = name
+		return true
+	end
+
+	function C:Start()
+		self.State = true
+		self:Ensure()
+		self:Default("ui.pos", nil)
+		if not self.Active.name then self:Load("default") end
+		self.Active.name = self.Active.name or "default"
+	end
+
+	function C:Stop()
+		self.State = false
+	end
+
+	C.Hub = Hub
+	Hub.Mods["core/config"] = C
+end)
+
+-- ================= core/math =================
+Hub:Define("core/math", function(Hub)
 	local M = {}
-	function M.Clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
-	function M.Lerp(a, b, t) return a + (b - a) * M.Clamp(t, 0, 1) end
-	function M.Approach(cur, tgt, rate, dt) return cur + (tgt - cur) * (1 - math.exp(-rate * dt)) end
-	function M.Rand(lo, hi) return lo + math.random() * (hi - lo) end
-	function M.Jitter(base, spread) return M.Rand(base - spread * 0.5, base + spread * 0.5) / 1000 end
-	M.Rarity = {
-		"Trash", "Common", "Uncommon", "Unusual", "Rare", "Legendary", "Mythical", "Exotic",
-		"Secret", "Relic", "Fragment", "Gemstone", "Extinct", "Limited", "Apex", "Divine Secret", "Special",
-	}
-	M.Color = {
-		Trash = Color3.fromRGB(150, 150, 150), Common = Color3.fromRGB(235, 235, 235),
-		Uncommon = Color3.fromRGB(120, 220, 120), Unusual = Color3.fromRGB(110, 190, 255),
-		Rare = Color3.fromRGB(90, 130, 255), Legendary = Color3.fromRGB(255, 190, 60),
-		Mythical = Color3.fromRGB(200, 90, 255), Exotic = Color3.fromRGB(255, 110, 200),
-		Secret = Color3.fromRGB(255, 60, 90), Relic = Color3.fromRGB(255, 225, 130),
-		Fragment = Color3.fromRGB(170, 200, 230), Gemstone = Color3.fromRGB(90, 240, 210),
-		Extinct = Color3.fromRGB(190, 90, 60), Limited = Color3.fromRGB(255, 140, 40),
-		Apex = Color3.fromRGB(255, 90, 30), ["Divine Secret"] = Color3.fromRGB(255, 250, 180),
-		Special = Color3.fromRGB(120, 255, 255),
-	}
-	function M.Ordinal(r)
-		for i, name in ipairs(M.Rarity) do if name == r then return i end end
+
+	M.Rarity = { "Trash", "Common", "Uncommon", "Rare", "Legendary", "Mythic", "Exotic", "Secret" }
+
+	function M.Rank(name)
+		for i, r in ipairs(M.Rarity) do
+			if r == name then return i end
+		end
 		return 0
 	end
-	function M.AtLeast(r, floor) return M.Ordinal(r) >= M.Ordinal(floor) end
-	M.Grades = {
-		{ n = "PERFECT", lo = 0.47, hi = 0.53, mult = 2.0 },
-		{ n = "Amazing", lo = 0.42, hi = 0.58, mult = 1.6 },
-		{ n = "Great", lo = 0.36, hi = 0.64, mult = 1.35 },
-		{ n = "Good", lo = 0.28, hi = 0.72, mult = 1.15 },
-		{ n = "Fine", lo = 0.18, hi = 0.82, mult = 1.0 },
-		{ n = "Meh", lo = 0.0, hi = 1.0, mult = 0.85 },
-	}
-	function M.Grade(p)
-		p = M.Clamp(p, 0, 1)
-		for _, b in ipairs(M.Grades) do if p >= b.lo and p <= b.hi then return b.n, b.mult end end
-		return "Meh", 0.85
+
+	function M.Snap(progress, target)
+		return math.abs(progress - target) <= 0.03
 	end
-	function M.IsPerfect(p) p = M.Clamp(p, 0, 1) return p >= 0.47 and p <= 0.53 end
-	-- T(p,t) = 1.2 + 6.8 * (1 + p/100) * (1 + t/100)
-	function M.Tension(p, t) return 1.2 + 6.8 * (1 + (p or 0) / 100) * (1 + (t or 0) / 100) end
-	function M.Damp(res, base) return base * (1 - M.Clamp(res or 0, 0, 100) / 100 * 0.85) end
+
+	function M.Damp(a, b, speed)
+		return a + (b - a) * (1 - math.exp(-speed * RunService.Heartbeat:Wait()))
+	end
+
 	function M.Predict(samples, frames, dt)
+		if #samples < 2 then return samples[#samples] or 0.5 end
 		local n = #samples
-		if n < 2 then return samples[n] or 0 end
-		local v = (samples[n] - samples[n - 1]) / math.max(dt, 1 / 240)
-		return samples[n] + v * dt * (frames or 2)
+		local v = (samples[n] - samples[n - 1]) / dt
+		return math.clamp(samples[n] + v * dt * frames, 0, 1)
 	end
-	function M.Snap(progress, target) return math.abs(progress - target) <= 0.03 end
-	function M:Start() self.State = true math.randomseed(os.clock() * 1e5) end
-	function M:Stop() self.State = false end
-	function M:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return M
+
+	M.Hub = Hub
+	Hub.Mods["core/math"] = M
 end)
 
--- ============ modules/autofish ============
-Hub:Define("modules/autofish", function()
+-- ================= util/notify =================
+Hub:Define("modules/util/notify", function(Hub)
+	local N = {}
+
+	N.Queue = {}
+
+	function N:Parent()
+		if gethui then return gethui() end
+		return game:GetService("CoreGui")
+	end
+
+	function N:Start()
+		self.State = true
+		self.Gui = Instance.new("ScreenGui")
+		self.Gui.Name = "FischHubNotify"
+		self.Gui.ResetOnSpawn = false
+		self.Gui.IgnoreGuiInset = true
+		self.Gui.DisplayOrder = 999
+		local ok = pcall(function()
+			self.Gui.Parent = self:Parent()
+		end)
+		if not ok then self.Gui.Parent = LP:WaitForChild("PlayerGui") end
+		self.Holder = Instance.new("Frame")
+		self.Holder.BackgroundTransparency = 1
+		self.Holder.Size = UDim2.new(0, 260, 1, 0)
+		self.Holder.Position = UDim2.new(1, -280, 0, 90)
+		self.Holder.Parent = self.Gui
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 6)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = self.Holder
+	end
+
+	function N:Stop()
+		self.State = false
+		if self.Gui then self.Gui:Destroy() end
+	end
+
+	function N:Push(title, text, kind)
+		if not self.Holder then return end
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, 0, 0, 44)
+		card.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+		card.BackgroundTransparency = 0.1
+		card.BorderSizePixel = 0
+		card.Parent = self.Holder
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 6)
+		corner.Parent = card
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(0, 3, 1, -12)
+		bar.Position = UDim2.new(0, 6, 0, 6)
+		bar.BorderSizePixel = 0
+		bar.BackgroundColor3 = kind == "warn" and Color3.fromRGB(230, 180, 60)
+			or kind == "err" and Color3.fromRGB(230, 80, 80)
+			or Color3.fromRGB(90, 200, 130)
+		bar.Parent = card
+		local t = Instance.new("TextLabel")
+		t.BackgroundTransparency = 1
+		t.Position = UDim2.new(0, 16, 0, 4)
+		t.Size = UDim2.new(1, -22, 0, 16)
+		t.Font = Enum.Font.GothamBold
+		t.TextSize = 13
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		t.TextColor3 = Color3.fromRGB(235, 235, 240)
+		t.Text = title
+		t.Parent = card
+		local b = Instance.new("TextLabel")
+		b.BackgroundTransparency = 1
+		b.Position = UDim2.new(0, 16, 0, 22)
+		b.Size = UDim2.new(1, -22, 0, 16)
+		b.Font = Enum.Font.Gotham
+		b.TextSize = 12
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.TextColor3 = Color3.fromRGB(160, 160, 170)
+		b.Text = text
+		b.Parent = card
+		task.delay(3.4, function()
+			if card.Parent then card:Destroy() end
+		end)
+	end
+
+	N.Hub = Hub
+	Hub.Mods["modules/util/notify"] = N
+end)
+
+-- ================= ui/widgets =================
+Hub:Define("modules/ui/widgets", function(Hub)
+	local W = {}
+
+	W.Theme = {
+		Bg = Color3.fromRGB(16, 16, 20),
+		Panel = Color3.fromRGB(22, 22, 27),
+		Line = Color3.fromRGB(38, 38, 45),
+		Text = Color3.fromRGB(235, 235, 240),
+		Dim = Color3.fromRGB(150, 150, 160),
+		Accent = Color3.fromRGB(120, 170, 255),
+	}
+
+	function W:Flag(k, d)
+		return self.Hub:Flag("ui." .. k, d)
+	end
+
+	function W:Label(parent, text, size)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Size = UDim2.new(1, 0, 0, size or 16)
+		l.Font = Enum.Font.Gotham
+		l.TextSize = size and 13 or 12
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextColor3 = self.Theme.Text
+		l.Text = text
+		l.Parent = parent
+		return l
+	end
+
+	function W:Toggle(parent, label, default, callback)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 26)
+		row.BackgroundTransparency = 1
+		row.Parent = parent
+		local text = Instance.new("TextLabel")
+		text.BackgroundTransparency = 1
+		text.Size = UDim2.new(1, -40, 1, 0)
+		text.Font = Enum.Font.Gotham
+		text.TextSize = 12
+		text.TextXAlignment = Enum.TextXAlignment.Left
+		text.TextColor3 = self.Theme.Text
+		text.Text = label
+		text.Parent = row
+		local button = Instance.new("TextButton")
+		button.AnchorPoint = Vector2.new(1, 0.5)
+		button.Position = UDim2.new(1, 0, 0.5, 0)
+		button.Size = UDim2.new(0, 30, 0, 16)
+		button.BorderSizePixel = 0
+		button.Text = ""
+		button.Parent = row
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = button
+		local knob = Instance.new("Frame")
+		knob.AnchorPoint = Vector2.new(0, 0.5)
+		knob.Position = UDim2.new(0, 2, 0.5, 0)
+		knob.Size = UDim2.new(0, 12, 0, 12)
+		knob.BorderSizePixel = 0
+		knob.Parent = button
+		local kc = Instance.new("UICorner")
+		kc.CornerRadius = UDim.new(1, 0)
+		kc.Parent = knob
+		local widget = { State = default and true or false, Callback = callback }
+		function widget:Render()
+			button.BackgroundColor3 = self.State and self.Theme.Accent or Color3.fromRGB(50, 50, 58)
+			knob.Position = self.State and UDim2.new(1, -14, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+			knob.BackgroundColor3 = self.State and Color3.fromRGB(255, 255, 255) or self.Theme.Dim
+		end
+		function widget:Set(state)
+			self.State = state and true or false
+			self:Render()
+			if self.Callback then task.spawn(self.Callback, self.State) end
+		end
+		widget.Theme = self.Theme
+		widget:Render()
+		button.MouseButton1Click:Connect(function()
+			self.State = not self.State
+			self:Render()
+			if self.Callback then task.spawn(self.Callback, self.State) end
+		end)
+		return widget
+	end
+
+	function W:Slider(parent, label, min, max, default, callback)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 34)
+		row.BackgroundTransparency = 1
+		row.Parent = parent
+		local text = Instance.new("TextLabel")
+		text.BackgroundTransparency = 1
+		text.Size = UDim2.new(1, 0, 0, 14)
+		text.Font = Enum.Font.Gotham
+		text.TextSize = 12
+		text.TextXAlignment = Enum.TextXAlignment.Left
+		text.TextColor3 = self.Theme.Text
+		text.Text = label
+		text.Parent = row
+		local bar = Instance.new("Frame")
+		bar.Position = UDim2.new(0, 0, 0, 22)
+		bar.Size = UDim2.new(1, 0, 0, 4)
+		bar.BorderSizePixel = 0
+		bar.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		bar.Parent = row
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BorderSizePixel = 0
+		fill.BackgroundColor3 = self.Theme.Accent
+		fill.Parent = bar
+		local slider = { Value = default }
+		local function render()
+			local span = max - min
+			local alpha = span == 0 and 0 or (slider.Value - min) / span
+			fill.Size = UDim2.new(math.clamp(alpha, 0, 1), 0, 1, 0)
+			text.Text = ("%s  (%s)"):format(label, tostring(math.floor(slider.Value * 10 + 0.5) / 10))
+		end
+		function slider:Set(value)
+			self.Value = math.clamp(value, min, max)
+			render()
+			if callback then task.spawn(callback, self.Value) end
+		end
+		bar.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			local function move()
+				local alpha = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+				slider:Set(min + (max - min) * alpha)
+			end
+			move()
+			local conn
+			conn = UserInputService.InputChanged:Connect(function(i)
+				if i.UserInputType == Enum.UserInputType.MouseMovement then move() end
+			end)
+			local up
+			up = UserInputService.InputEnded:Connect(function(i)
+				if i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+				conn:Disconnect()
+				up:Disconnect()
+			end)
+		end)
+		render()
+		return slider
+	end
+
+	function W:Dropdown(parent, label, options, default, callback)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 24)
+		row.BackgroundTransparency = 1
+		row.Parent = parent
+		local head = Instance.new("TextButton")
+		head.Size = UDim2.new(1, 0, 1, 0)
+		head.BorderSizePixel = 0
+		head.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+		head.Font = Enum.Font.Gotham
+		head.TextSize = 12
+		head.TextXAlignment = Enum.TextXAlignment.Left
+		head.TextColor3 = self.Theme.Text
+		head.Text = ("  %s: %s"):format(label, default or "select...")
+		head.Parent = row
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 5)
+		corner.Parent = head
+		local dropdown = { Value = default, Open = false }
+		function dropdown:Build()
+			if self.List then self.List:Destroy() end
+			local list = Instance.new("Frame")
+			list.Size = UDim2.new(1, 0, 0, math.min(#options * 20, 120))
+			list.Position = UDim2.new(0, 0, 1, 2)
+			list.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+			list.BorderSizePixel = 0
+			list.ZIndex = 5
+			list.Parent = row
+			local scroll = Instance.new("ScrollingFrame")
+			scroll.Size = UDim2.new(1, 0, 1, 0)
+			scroll.BackgroundTransparency = 1
+			scroll.BorderSizePixel = 0
+			scroll.CanvasSize = UDim2.new(0, 0, 0, #options * 20)
+			scroll.ScrollBarThickness = 3
+			scroll.Parent = list
+			for _, opt in ipairs(options) do
+				local b = Instance.new("TextButton")
+				b.Size = UDim2.new(1, 0, 0, 20)
+				b.BackgroundTransparency = 1
+				b.Font = Enum.Font.Gotham
+				b.TextSize = 12
+				b.TextXAlignment = Enum.TextXAlignment.Left
+				b.TextColor3 = self.Theme.Dim
+				b.Text = "  " .. opt
+				b.ZIndex = 6
+				b.Parent = scroll
+				b.MouseButton1Click:Connect(function()
+					self.Value = opt
+					head.Text = ("  %s: %s"):format(label, opt)
+					self:Close()
+					if callback then task.spawn(callback, opt) end
+				end)
+			end
+			self.List = list
+		end
+		function dropdown:Open_()
+			self.Open = true
+			self:Build()
+		end
+		function dropdown:Close()
+			self.Open = false
+			if self.List then self.List:Destroy() self.List = nil end
+		end
+		head.MouseButton1Click:Connect(function()
+			if self.Open then self:Close() else self:Open_() end
+		end)
+		return dropdown
+	end
+
+	function W:Button(parent, label, callback)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 26)
+		b.BorderSizePixel = 0
+		b.BackgroundColor3 = Color3.fromRGB(34, 34, 42)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 12
+		b.TextColor3 = self.Theme.Text
+		b.Text = label
+		b.Parent = parent
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 5)
+		corner.Parent = b
+		b.MouseButton1Click:Connect(function()
+			task.spawn(callback)
+		end)
+		return b
+	end
+
+	function W:Textbox(parent, label, default, callback)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 40)
+		row.BackgroundTransparency = 1
+		row.Parent = parent
+		self:Label(row, label)
+		local box = Instance.new("TextBox")
+		box.Position = UDim2.new(0, 0, 0, 18)
+		box.Size = UDim2.new(1, 0, 0, 20)
+		box.BorderSizePixel = 0
+		box.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+		box.Font = Enum.Font.Gotham
+		box.TextSize = 11
+		box.TextXAlignment = Enum.TextXAlignment.Left
+		box.TextColor3 = self.Theme.Text
+		box.PlaceholderText = default or ""
+		box.Text = ""
+		box.Parent = row
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 5)
+		corner.Parent = box
+		local widget = {}
+		function widget:Get()
+			return box.Text ~= "" and box.Text or box.PlaceholderText
+		end
+		box.FocusLost:Connect(function()
+			if callback then task.spawn(callback, box.Text) end
+		end)
+		return widget
+	end
+
+	W.Hub = Hub
+	Hub.Mods["modules/ui/widgets"] = W
+end)
+
+-- ================= ui/tabs =================
+Hub:Define("modules/ui/tabs", function(Hub)
+	local T = {}
+
+	function T:Start()
+		self.State = true
+	end
+
+	function T:Stop()
+		self.State = false
+	end
+
+	function T:Build(window, names)
+		self.Window = window
+		self.Rows = {}
+		self.Order = names
+		local theme = window:Theme()
+		local strip = Instance.new("Frame")
+		strip.Size = UDim2.new(1, 0, 0, 26)
+		strip.BackgroundTransparency = 1
+		strip.Parent = window:Body()
+		local layout = Instance.new("UIListLayout")
+		layout.FillDirection = Enum.FillDirection.Horizontal
+		layout.Padding = UDim.new(0, 4)
+		layout.Parent = strip
+		for _, name in ipairs(names) do
+			local b = Instance.new("TextButton")
+			b.Size = UDim2.new(0, 62, 1, 0)
+			b.BorderSizePixel = 0
+			b.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+			b.Font = Enum.Font.GothamMedium
+			b.TextSize = 11
+			b.TextColor3 = theme.Dim
+			b.Text = name
+			b.Parent = strip
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 5)
+			corner.Parent = b
+			local row = { button = b, groups = {} }
+			self.Rows[name] = row
+			b.MouseButton1Click:Connect(function()
+				self:Select(name)
+			end)
+		end
+		self:Select(names[1])
+	end
+
+	function T:Select(name)
+		local row = self.Rows[name]
+		if not row then return end
+		self.Active = name
+		for other, r in pairs(self.Rows) do
+			r.button.BackgroundColor3 = other == name and Color3.fromRGB(40, 40, 50) or Color3.fromRGB(28, 28, 34)
+			r.button.TextColor3 = other == name and self.Window:Theme().Text or self.Window:Theme().Dim
+			for _, group in ipairs(r.groups) do
+				group.frame.Visible = other == name
+			end
+		end
+	end
+
+	function T:Group(label)
+		local row = self.Rows[self.Active]
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.new(1, 0, 0, 0)
+		frame.AutomaticSize = Enum.AutomaticSize.Y
+		frame.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
+		frame.BorderSizePixel = 0
+		frame.Parent = self.Window:Body()
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 5)
+		pad.PaddingBottom = UDim.new(0, 6)
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.PaddingRight = UDim.new(0, 6)
+		pad.Parent = frame
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 4)
+		layout.Parent = frame
+		local title = Instance.new("TextLabel")
+		title.Size = UDim2.new(1, 0, 0, 14)
+		title.BackgroundTransparency = 1
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 11
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.TextColor3 = self.Window:Theme().Accent
+		title.Text = label:upper()
+		title.Parent = frame
+		local inner = Instance.new("Frame")
+		inner.Size = UDim2.new(1, 0, 0, 0)
+		inner.AutomaticSize = Enum.AutomaticSize.Y
+		inner.BackgroundTransparency = 1
+		inner.Parent = frame
+		local innerLayout = Instance.new("UIListLayout")
+		innerLayout.Padding = UDim.new(0, 4)
+		innerLayout.Parent = inner
+		table.insert(row.groups, { frame = frame })
+		frame.Visible = false
+		return inner
+	end
+
+	T.Hub = Hub
+	Hub.Mods["modules/ui/tabs"] = T
+end)
+
+-- ================= ui/window =================
+Hub:Define("modules/ui/window", function(Hub)
+	local W = {}
+
+	W.Theme = {
+		Bg = Color3.fromRGB(16, 16, 20),
+		Panel = Color3.fromRGB(22, 22, 27),
+		Line = Color3.fromRGB(38, 38, 45),
+		Text = Color3.fromRGB(235, 235, 240),
+		Dim = Color3.fromRGB(150, 150, 160),
+		Accent = Color3.fromRGB(120, 170, 255),
+	}
+
+	function W:Theme()
+		return self.Theme
+	end
+
+	function W:Flag(k, d)
+		return self.Hub:Flag("ui." .. k, d)
+	end
+
+	function W:Start()
+		if self.State then return end
+		self.State = true
+		self:Build()
+		self:Show(true)
+	end
+
+	function W:Stop()
+		self:Show(false)
+		self.State = false
+	end
+
+	function W:Body()
+		return self.Scroll
+	end
+
+	function W:MakeDrag(frame)
+		local dragging, delta = false, nil
+		frame.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then return end
+			dragging = true
+			delta = input.Position - self.Gui.AbsolutePosition
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if not dragging then return end
+			if input.UserInputType ~= Enum.UserInputType.MouseMovement
+				and input.UserInputType ~= Enum.UserInputType.Touch then return end
+			self.Gui.Position = UDim2.fromOffset(input.Position.X - delta.X, input.Position.Y - delta.Y)
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then return end
+			dragging = false
+			self.Hub.Config:Set("ui.pos", { x = self.Gui.AbsolutePosition.X, y = self.Gui.AbsolutePosition.Y })
+		end)
+	end
+
+	function W:Restore()
+		local pos = self.Hub.Config:Get("ui.pos")
+		if type(pos) == "table" and pos.x and pos.y then
+			self.Gui.Position = UDim2.fromOffset(pos.x, pos.y)
+		else
+			self.Gui.Position = UDim2.new(0.5, -150, 0.5, -190)
+		end
+	end
+
+	function W:MakeKeys()
+		self.Hub:On(UserInputService.InputBegan, function(input, processed)
+			if processed then return end
+			if input.KeyCode == Enum.KeyCode.RightShift then
+				self:Toggle()
+			end
+		end)
+	end
+
+	function W:Build()
+		if self.Gui then return end
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "FischHub"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 100
+		local ok = pcall(function()
+			gui.Parent = gethui and gethui() or game:GetService("CoreGui")
+		end)
+		if not ok then gui.Parent = LP:WaitForChild("PlayerGui") end
+		self.Gui = gui
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.new(0, 300, 0, 380)
+		frame.BackgroundColor3 = self.Theme.Bg
+		frame.BorderSizePixel = 0
+		frame.Parent = gui
+		self.Frame = frame
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = frame
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = self.Theme.Line
+		stroke.Parent = frame
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(1, 0, 0, 28)
+		bar.BackgroundColor3 = self.Theme.Panel
+		bar.BorderSizePixel = 0
+		bar.Parent = frame
+		local bc = Instance.new("UICorner")
+		bc.CornerRadius = UDim.new(0, 8)
+		bc.Parent = bar
+		local title = Instance.new("TextLabel")
+		title.BackgroundTransparency = 1
+		title.Position = UDim2.new(0, 10, 0, 0)
+		title.Size = UDim2.new(1, -60, 1, 0)
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 12
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.TextColor3 = self.Theme.Text
+		title.Text = "FischHub"
+		title.Parent = bar
+		local close = Instance.new("TextButton")
+		close.AnchorPoint = Vector2.new(1, 0.5)
+		close.Position = UDim2.new(1, -8, 0.5, 0)
+		close.Size = UDim2.new(0, 18, 0, 18)
+		close.BorderSizePixel = 0
+		close.BackgroundColor3 = Color3.fromRGB(50, 50, 58)
+		close.Font = Enum.Font.GothamBold
+		close.TextSize = 12
+		close.TextColor3 = self.Theme.Text
+		close.Text = "x"
+		close.Parent = bar
+		local cc = Instance.new("UICorner")
+		cc.CornerRadius = UDim.new(0, 4)
+		cc.Parent = close
+		close.MouseButton1Click:Connect(function()
+			self:Show(false)
+		end)
+		local scroll = Instance.new("ScrollingFrame")
+		scroll.Position = UDim2.new(0, 0, 0, 34)
+		scroll.Size = UDim2.new(1, 0, 1, -34)
+		scroll.BackgroundTransparency = 1
+		scroll.BorderSizePixel = 0
+		scroll.ScrollBarThickness = 3
+		scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.Parent = frame
+		self.Scroll = scroll
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 6)
+		layout.Parent = scroll
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 6)
+		pad.PaddingLeft = UDim.new(0, 8)
+		pad.PaddingRight = UDim.new(0, 8)
+		pad.Parent = scroll
+		self:MakeDrag(bar)
+		self:MakeKeys()
+		self:Restore()
+		if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+			self:MakePill()
+		end
+	end
+
+	function W:MakePill()
+		local pill = Instance.new("TextButton")
+		pill.Size = UDim2.new(0, 30, 0, 30)
+		pill.Position = UDim2.new(0, 14, 0, 110)
+		pill.BorderSizePixel = 0
+		pill.BackgroundColor3 = self.Theme.Accent
+		pill.Font = Enum.Font.GothamBold
+		pill.TextSize = 14
+		pill.TextColor3 = Color3.new(0, 0, 0)
+		pill.Text = "F"
+		pill.Parent = self.Gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = pill
+		pill.MouseButton1Click:Connect(function()
+			self:Toggle()
+		end)
+	end
+
+	function W:Toggle()
+		self:Show(not self.State or not self.Frame.Visible)
+		self.State = self.Frame.Visible
+	end
+
+	function W:Show(on)
+		if not self.Frame then return end
+		self.Frame.Visible = on
+		self.State = on
+	end
+
+	function W:Destroy()
+		if self.Gui then self.Gui:Destroy() end
+		self.Gui = nil
+	end
+
+	W.Hub = Hub
+	Hub.Mods["modules/ui/window"] = W
+end)
+
+-- ================= modules/autofish =================
+Hub:Define("modules/autofish", function(Hub)
 	local A = {}
-	A._phase, A._pos, A._dir, A._caught, A._skipped = "idle", 0, 1, 0, 0
-	local AMIN, AMAX, SWEEP = 0.12, 0.35, 0.85
-	local function now() return os.clock() end
-	function A:Flag(k, d) return self.Hub:Flag("af." .. k, d) end
-	function A:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function A:Flag(k, d)
+		return self.Hub:Flag("af." .. k, d)
 	end
-	function A:RodOk()
-		if not self.Hub.Char:Rod() then self._why = "no rod" return false end
-		local d = self.Hub.Char:RodDurability()
-		if d and d <= self:Flag("minDurability", 15) then self._why = "durability" return false end
-		return true
+
+	function A:Notify(t, k)
+		self.Hub:Notify("Auto fish", t, k)
 	end
-	function A:BaitOk()
-		if not self:Flag("requireBait", true) then return true end
-		if not self.Hub.Char:HasBait() then self._why = "no bait" return false end
-		return true
+
+	function A:Allowed(f)
+		local min = self:Flag("minRarity", "Trash")
+		return self.Hub.Math.Rank(f.rarity) >= self.Hub.Math.Rank(min)
 	end
-	function A:BagOk()
-		if not self:Flag("stopBagFull", true) then return true end
-		local inv = LP:FindFirstChild("Inventory") or LP:FindFirstChild("Backpack")
-		if not inv then return true end
-		local cap = inv:GetAttribute("Capacity") or inv:GetAttribute("MaxSlots")
-		local used = inv:GetAttribute("Used") or #inv:GetChildren()
-		if cap and used and used >= cap then self._why = "bag full" return false end
-		return true
-	end
-	function A:WeightOk()
-		if not self:Flag("stopWeightLimit", true) then return true end
-		local st = LP:FindFirstChild("Stats") or LP:FindFirstChild("PlayerStats")
-		if not st then return true end
-		local cur = st:GetAttribute("Weight") or st:GetAttribute("CurrentWeight")
-		local cap = st:GetAttribute("MaxWeight") or st:GetAttribute("WeightCap")
-		if cur and cap and cur >= cap * 0.98 then self._why = "weight" return false end
-		return true
-	end
-	function A:Gates()
-		if not self.Hub.Char:Alive() then self._why = "dead" return false end
-		return self:RodOk() and self:BaitOk() and self:BagOk() and self:WeightOk()
-	end
-	function A:Sample(dt)
-		local gui = LP:FindFirstChild("PlayerGui")
-		local bar = gui and gui:FindFirstChild("CastBar", true)
-		if bar then
-			local fill = bar:FindFirstChild("Fill", true) or bar:FindFirstChild("Bar", true)
-			if fill and fill:IsA("GuiObject") and fill.Parent and fill.Parent.AbsoluteSize.X > 0 then
-				return math.clamp(fill.AbsolutePosition.X / fill.Parent.AbsoluteSize.X, 0, 1)
-			end
-		end
-		self._pos += self._dir * dt / SWEEP
-		if self._pos >= 1 then self._pos = 1 self._dir = -1
-		elseif self._pos <= 0 then self._pos = 0 self._dir = 1 end
-		return self._pos
-	end
-	function A:Cast()
-		if self.Hub.Remote:IsDegraded("cast") then return end
-		if not self.Hub.Char:BobberClear() then return end
-		self._pos, self._dir, self._phase = 0, 1, "casting"
-		self.Hub.Remote:Fire("cast")
-	end
+
 	function A:Grade()
-		local perfectOnly = self:Flag("perfectOnly", false)
-		local deadline, last = now() + 2, now()
-		while self._rec.alive and self._phase == "casting" do
-			local dt = math.min(now() - last, 1 / 20) last = now()
-			local p = self:Sample(dt)
-			if perfectOnly then
-				if self.Hub.Math.IsPerfect(p) then self.Hub.Remote:Fire("cast") self._phase = "shaking" return end
-			else
-				local g = self.Hub.Math.Grade(p)
-				if g ~= "Meh" and p > 0.3 then self.Hub.Remote:Fire("cast") self._phase = "shaking" return end
-			end
-			if now() > deadline then self.Hub.Remote:Fire("cast") self._phase = "shaking" return end
-			RS.Heartbeat:Wait()
+		if not self._rec then return end
+		local t = self:Flag("castTimeout", 14)
+		if now() - self._rec.started > t then
+			self._rec.grade = "timeout"
+			self._rec.alive = false
+			self._phase = "idle"
+			self:Notify("cast timeout", "warn")
 		end
 	end
-	function A:Shake()
-		if self:Flag("disableShake", false) then return end
-		local rod = self.Hub.Char:Rod()
-		local lure = rod and (rod:GetAttribute("LureSpeed") or rod:GetAttribute("Lure")) or 0
-		local interval = math.max(1 - math.clamp(lure, 0, 100) / 100, 0.15)
-		local deadline = now() + interval
-		while self._rec.alive and self._phase == "shaking" and now() < deadline do
-			self.Hub.Remote:Fire("shake") RS.Heartbeat:Wait()
-		end
-		self._phase = "awaiting"
-	end
-	function A:Bitten()
-		local b = self.Hub.Char:Bobber() if not b then return false end
-		if b:GetAttribute("Bite") or b:GetAttribute("Biting") then return true end
-		local m = b:FindFirstChild("Exclamation") or b:FindFirstChild("Alert")
-		return m ~= nil and m:IsA("GuiObject") and m.Visible
-	end
-	function A:Await()
-		local deadline = now() + self:Flag("biteTimeout", 18)
-		while self._rec.alive and self._phase == "awaiting" do
-			if self:Bitten() then self._phase = "reeling" return end
-			if now() > deadline then self.Hub.Remote:Fire("cast") self._phase = "idle" return end
-			RS.Heartbeat:Wait()
-		end
-	end
-	function A:Allowed(r)
-		if not r then return true end
-		return self.Hub.Math.AtLeast(r, self:Flag("minRarity", "Trash"))
-	end
+
 	function A:Reel()
 		local R = self.Hub.Remote
-		R:Fire("reel")
-		if self:Flag("instantReel", true) then R:Fire("reel", 100) end
-		local s = self.Hub.Mods["modules/minigame"]
-		if s and s.State and s.Attach then pcall(s.Attach, s) end
-		local until_ = now() + 3.5
-		while self._rec.alive and self._phase == "reeling" and now() < until_ do
-			if not self.Hub.Char:Alive() then break end
-			RS.Heartbeat:Wait()
+		local now_ = now()
+		local until_ = now_ + 3.5
+		while now() < until_ do
+			if not self.State then return end
+			R:Fire("reel")
+			task.wait(0.25)
 		end
-		local b = self.Hub.Char:Bobber()
-		local name = b and (b:GetAttribute("FishName") or b:GetAttribute("Caught"))
-		local rarity = b and b:GetAttribute("Rarity")
-		if name and not self:Allowed(rarity) then
-			self._skipped += 1
-			if self:Flag("discardJunk", true) then R:Fire("sell", name) end
-		elseif name then
-			self._caught += 1
-			local wh = self.Hub.Mods["modules/webhook"]
-			if wh and wh.State and wh.Enqueue then
-				pcall(wh.Enqueue, wh, { name = name, rarity = rarity, weight = 0, zone = game.PlaceId, stamp = os.time() })
-			end
+	end
+
+	function A:Cast()
+		local R = self.Hub.Remote
+		local rec = {
+			started = now(),
+			alive = true,
+			grade = nil,
+		}
+		self._rec = rec
+		self._phase = "cast"
+		local ok = R:Fire("cast")
+		if not ok then
+			rec.grade = "firefail"
+			rec.alive = false
+			self._phase = "idle"
+			return
 		end
+		local deadline = now() + self:Flag("castTimeout", 14)
+		while rec.alive and now() < deadline do
+			if not self.State then return end
+			task.wait(0.1)
+		end
+		if rec.grade == nil then rec.grade = "timeout" end
+		self:Reel()
 		self._phase = "idle"
 	end
-	function A:Step(dt)
-		if not self.State or not self._rec.alive then return end
-		if not self:Gates() then
-			if self:Flag("stopOnFail", false) then self:Stop() self:Notify("stopped: " .. tostring(self._why), "warn") end
-			self._phase = "idle" return
-		end
-		local p = self._phase
-		if p == "idle" then task.wait(math.random() * (AMAX - AMIN) + AMIN) self:Cast()
-		elseif p == "casting" then self:Grade()
-		elseif p == "shaking" then self:Shake()
-		elseif p == "awaiting" then self:Await()
-		elseif p == "reeling" then self:Reel() end
+
+	function A:Sample(f, dt)
+		local root = self.Hub.Char:Root()
+		if not root then return end
+		local pos = f.Position
+		local dir = pos - root.Position
+		local dist = dir.Magnitude
+		if dist < 1 then return end
+		local dirN = dir.Unit
+		local SWEEP = 8
+		local hit = workspace:Raycast(root.Position, dirN * (dist + 2), self.Params)
+		local travel = hit and (hit.Position - root.Position).Magnitude or dist
+		self._pos = (self._pos or 0) + travel / SWEEP
+		self._dir = dirN
+		self._samples = self._samples or {}
+		table.insert(self._samples, math.clamp(travel / SWEEP, 0, 1))
+		if #self._samples > 12 then table.remove(self._samples, 1) end
 	end
+
+	function A:Step()
+		if not self.State or not self._rec.alive then return end
+		local dt = RunService.Heartbeat:Wait()
+		if self:Flag("stopOnFail", false) and self._rec.grade then
+			self.State = false
+			self:Notify("stopped: " .. tostring(self._rec.grade), "err")
+			return
+		end
+		self:Grade()
+	end
+
 	function A:Start()
-		if self.State then return end
-		if self.Hub.Remote:IsDegraded("cast") then self:Notify("cast remote missing", "error") return end
-		self.State, self._why, self._phase = true, nil, "idle"
+		if self.Hub.Remote:IsDegraded("cast") then
+			self:Notify("cast remote missing", "err")
+			return
+		end
+		self.State = true
+		self._why = nil
+		self._phase = "idle"
+		self.Params = RaycastParams.new()
+		self.Params.FilterType = Enum.RaycastFilterType.Exclude
+		self.Params.FilterDescendantsInstances = { LP.Character }
 		self._rec = self.Hub:Spawn(function()
 			local last = now()
 			while self._rec and self._rec.alive do
-				local dt = math.min(now() - last, 1 / 20) last = now()
-				local ok, err = pcall(self.Step, self, dt)
-				if not ok then self.Hub:Warn("af", tostring(err)) self._phase = "idle" end
-				RS.Heartbeat:Wait()
+				local ok, err = pcall(self.Step, self)
+				if not ok then
+					self.Hub:Warn("autofish", tostring(err))
+					task.wait(0.5)
+				end
+				if self._rec and not self._rec.alive then break end
+				if now() - last > self:Flag("castTimeout", 14) and self._phase == "idle" then
+					last = now()
+				end
+				RunService.Heartbeat:Wait()
 			end
 		end)
 		self:Notify("auto fish on", "ok")
 	end
+
 	function A:Stop()
-		if not self.State then return end
 		self.State = false
-		if self._rec then self.Hub:Kill(self._rec) self._rec = nil end
-		self._phase = "idle" self:Notify("auto fish off", "info")
+		self.Hub:Kill(self._rec)
+		self._rec = nil
+		self._phase = "idle"
+		self:Notify("auto fish off", "warn")
 	end
-	function A:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return A
+
+	function A:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	A.Hub = Hub
+	Hub.Mods["modules/autofish"] = A
 end)
 
--- ============ modules/minigame ============
-Hub:Define("modules/minigame", function()
+-- ================= modules/minigame =================
+Hub:Define("modules/minigame", function(Hub)
 	local S = {}
-	S._mode, S._streak, S._samples = "Legit", 0, {}
-	local BAR, LOCK, UNLOCK = 0.30, 1.2, 0.20
-	local function now() return os.clock() end
-	function S:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function S:Flag(k, d)
+		return self.Hub:Flag("mg." .. k, d)
 	end
-	function S:SetMode(m) self._mode = m end
-	function S:Mode() return self._mode end
-	function S:Streak() return self._streak end
+
+	function S:Notify(t, k)
+		self.Hub:Notify("Solver", t, k)
+	end
+
 	function S:Bar()
-		local g = LP:FindFirstChild("PlayerGui") if not g then return nil end
-		local f
-		pcall(function() f = g:FindFirstChild("MinigameBar", true) or g:FindFirstChild("Bar", true) end)
-		return f
-	end
-	function S:Track() local b = self:Bar() return b and b.Parent end
-	function S:Fish()
-		local t = self:Track() if not t then return nil end
-		return t:FindFirstChild("Fish", true) or t:FindFirstChild("Target", true)
-	end
-	function S:Progress()
-		local t = self:Track() if not t then return nil end
-		local v = t:GetAttribute("Progress") or t:GetAttribute("CatchProgress")
-		return v and math.clamp(v, 0, 1) or nil
-	end
-	function S:Resilience()
-		local t = self:Track()
-		local v = t and t:GetAttribute("Resilience")
-		if v == nil then
-			local rod = self.Hub.Char:Rod()
-			v = rod and rod:GetAttribute("Resilience")
+		local pg = LP:FindFirstChild("PlayerGui")
+		if not pg then return end
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("GuiObject") and (d.Name == "MinigameBar" or d.Name == "Bar") then
+				return d
+			end
 		end
-		return tonumber(v) or 0
 	end
+
 	function S:Tension()
-		local t = self:Track()
-		return tonumber(t and t:GetAttribute("ProgressSpeed")) or 0, tonumber(t and t:GetAttribute("Tension")) or 0
+		local bar = self:Bar()
+		if not bar then return end
+		local fish = bar:FindFirstChild("Fish") or bar:FindFirstChild("FishIcon")
+		local control = bar:FindFirstChild("Control") or bar:FindFirstChild("Slider")
+		if not fish or not control then return end
+		return fish, control
 	end
-	function S:Norm(part)
-		local t = self:Track() if not t or not part then return nil end
-		return math.clamp((part.AbsolutePosition.X - t.AbsolutePosition.X) / math.max(t.AbsoluteSize.X, 1), 0, 1)
+
+	function S:Norm(obj)
+		local bar = self:Bar()
+		if not bar then return end
+		local rel = (obj.AbsolutePosition.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X
+		return math.clamp(rel, 0, 1)
 	end
-	function S:Centre()
-		local b = self:Bar() if not b then return nil end
-		local o = self:Norm(b) if not o then return nil end
-		local control = tonumber(b:GetAttribute("Control")) or 0
-		return o + BAR * 0.5, BAR + control / 100 * BAR
+
+	function S:Resilience()
+		return self:Flag("resilience", 0.5)
 	end
-	function S:Move(target)
-		local t = self:Track() if not t then return end
-		pcall(function()
-			VIM:SendMouseMoveEvent(t.AbsolutePosition + Vector2.new(target * t.AbsoluteSize.X, t.AbsoluteSize.Y * 0.5), true)
-		end)
+
+	function S:Centre(fish, control)
+		local f = self:Norm(fish)
+		local c = self:Norm(control)
+		if not f or not c then return end
+		return math.clamp((f + c) / 2, 0, 1)
 	end
-	function S:Snap(target, bail)
-		self:Move(target)
-		self._lastSnap = now()
-		if bail then self._streak = 0 end
-	end
-	function S:Attach() self._samples = {} self._lastSnap = now() self._pending = nil end
-	function S:Step(dt)
-		if not self.State or not self._rec.alive then return end
-		local track = self:Track()
-		if not track or not track.Visible then return end
-		local fish = self:Fish()
-		local pos = fish and self:Norm(fish) if not pos then return end
-		local centre = self:Centre() if not centre then return end
-		table.insert(self._samples, pos)
-		if #self._samples > 3 then table.remove(self._samples, 1) end
-		local predicted = self.Hub.Math.Predict(self._samples, 3, dt)
+
+	function S:Step()
+		local fish, control = self:Tension()
+		if not fish or not control then return end
+		local dt = RunService.Heartbeat:Wait()
+		self._samples = self._samples or {}
+		local f = self:Norm(fish)
+		if not f then return end
+		table.insert(self._samples, f)
+		if #self._samples > 12 then table.remove(self._samples, 1) end
+		local centre = self:Centre(fish, control)
+		local target = self.Hub.Math.Predict(self._samples, 3, dt)
+		local snapping = self.Hub.Math.Snap(target, centre)
 		local rate = self.Hub.Math.Damp(self:Resilience(), 14)
-		local target = self.Hub.Math.Approach(centre, predicted, rate, dt)
-		local progress = self:Progress() or 0
-		local _, tension = self:Tension()
-		if now() - (self._lastSnap or 0) < LOCK and progress < UNLOCK then return end
-		local snapping = self.Hub.Math.Snap(progress, target)
-		if self._mode == "Blatant" then self:Snap(target) return end
-		local reaction
-		if self._mode == "Adaptive" then
-			reaction = self._streak >= 8 and 0 or math.random() * 0.09 + 0.09
-		else
-			reaction = math.random() * 0.09 + 0.09
-		end
-		if tension > 85 and self._streak >= 10 and not snapping then self:Snap(target, true) return end
-		if reaction > 0 then
-			if not self._pending or now() - self._pending > reaction then self._pending = now() self:Move(target) end
-		else
-			self:Move(target)
-		end
+		local offset = (target - centre) * rate
+		local screen = CAM:WorldToViewportPoint(workspace.CurrentCamera.CFrame.Position)
+		VirtualInputManager:SendMouseMoveEvent(screen.X + offset * 60, screen.Y, false)
 	end
-	function S:OnCatch()
-		local b = self:Bar()
-		if b and b:GetAttribute("Perfect") then
-			self._streak += 1
-			if self._streak >= 10 then self:Notify(("perfect streak %d"):format(self._streak), "ok") end
-		else
-			self._streak = 0
-		end
-	end
+
 	function S:Start()
-		if self.State then return end
-		self.State = true self:Attach()
+		self.State = true
 		self._rec = self.Hub:Spawn(function()
-			local last = now()
 			while self._rec and self._rec.alive do
-				local dt = math.min(now() - last, 1 / 20) last = now()
-				local ok, err = pcall(self.Step, self, dt)
-				if not ok then self.Hub:Warn("solver", tostring(err)) end
-				RS.Heartbeat:Wait()
+				local ok, err = pcall(self.Step, self)
+				if not ok then self.Hub:Warn("minigame", tostring(err)) end
+				if self._rec and not self._rec.alive then break end
+				RunService.Heartbeat:Wait()
 			end
 		end)
+		self:Notify("solver on", "ok")
 	end
+
 	function S:Stop()
-		if not self.State then return end
 		self.State = false
-		if self._rec then self.Hub:Kill(self._rec) self._rec = nil end
-		table.clear(self._samples)
+		self.Hub:Kill(self._rec)
+		self._rec = nil
+		self:Notify("solver off", "warn")
 	end
-	function S:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return S
+
+	function S:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	S.Hub = Hub
+	Hub.Mods["modules/minigame"] = S
 end)
 
--- ============ modules/sell ============
-Hub:Define("modules/sell", function()
+-- ================= modules/sell =================
+Hub:Define("modules/sell", function(Hub)
 	local S = {}
+
 	S._sold, S._kept = 0, 0
-	function S:Flag(k, d) return self.Hub:Flag("sell." .. k, d) end
-	function S:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function S:Flag(k, d)
+		return self.Hub:Flag("sell." .. k, d)
 	end
+
+	function S:Notify(t, k)
+		self.Hub:Notify("Auto sell", t, k)
+	end
+
 	function S:Whitelist()
-		local set = {}
-		for name in string.gmatch(self:Flag("whitelist", "Kittyfish,Candy Cane,Ancient Serpent"), "[^,]+") do
-			local t = string.match(name, "^%s*(.-)%s*$")
-			if t and #t > 0 then set[t:lower()] = true end
-		end
-		return set
-	end
-	function S:Keep(f)
-		if not f then return true end
-		if self:Whitelist()[f.name:lower()] then return true end
-		if f.rarity and not self.Hub.Math.AtLeast(f.rarity, self:Flag("minRarity", "Legendary")) then return true end
-		local per = self:Flag("minPerKg", 0)
-		if per > 0 and f.value and f.weight and f.weight > 0 and f.value / f.weight < per then return true end
-		return false
-	end
-	function S:Merchant()
-		local root = self.Hub.Char:Root() if not root then return nil end
-		local best, bestD
-		for _, obj in ipairs(workspace:GetDescendants()) do
-			if obj:IsA("Model") and (obj:GetAttribute("Merchant") or obj.Name == "Merchant" or obj.Name == "FishMerchant") then
-				local part = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-				if part then
-					local d = (part.Position - root.Position).Magnitude
-					if not bestD or d < bestD then best, bestD = obj, d end
-				end
-			end
-		end
-		return best
-	end
-	function S:Bag()
 		local out = {}
-		local inv = LP:FindFirstChild("Inventory") or LP:FindFirstChild("Backpack")
-		if not inv then return out end
-		for _, item in ipairs(inv:GetChildren()) do
-			local name = item:GetAttribute("FishName") or item.Name
-			if name then
+		for name in self:Flag("keep", ""):gmatch("[^,]+") do
+			out[name:lower():gsub("%s", "")] = true
+		end
+		return out
+	end
+
+	function S:Keep(f)
+		if not f.name then return false end
+		if self:Whitelist()[f.name:lower()] then return true end
+		return self.Hub.Math.Rank(f.rarity) >= self.Hub.Math.Rank(self:Flag("minRarity", "Uncommon"))
+	end
+
+	function S:Merchant()
+		return workspace:FindFirstChild("Merchant")
+	end
+
+	function S:Bag()
+		local bag = LP.Character and LP.Character:FindFirstChild("Backpack")
+		if not bag then return end
+		local out = {}
+		for _, t in ipairs(bag:GetChildren()) do
+			if t:IsA("Tool") then
 				table.insert(out, {
-					ref = item, name = name, rarity = item:GetAttribute("Rarity"),
-					value = tonumber(item:GetAttribute("Value")), weight = tonumber(item:GetAttribute("Weight")),
-					dup = item:GetAttribute("Duplicate") == true,
+					name = t.Name,
+					ref = t,
+					rarity = t:GetAttribute("Rarity") or "Trash",
 				})
 			end
 		end
 		return out
 	end
+
 	function S:RunOnce()
-		local todo = {}
-		for _, f in ipairs(self:Bag()) do
-			if self:Keep(f) then
-				self._kept += 1
-			elseif self:Flag("duplicatesOnly", false) and not f.dup then
-				self._kept += 1
+		if not self:Merchant() then return end
+		for _, f in ipairs(self:Bag() or {}) do
+			if not self:Keep(f) then
+				local ok = self.Hub.Remote:Fire("sell", f.ref)
+				if ok then
+					self._sold = self._sold + 1
+				end
+				task.wait(0.1)
 			else
-				table.insert(todo, f)
+				self._kept = self._kept + 1
 			end
 		end
-		if #todo == 0 then return end
-		if self:Flag("dryRun", false) then
-			for _, f in ipairs(todo) do self:Notify(("dry: %s"):format(f.name), "info") end
+	end
+
+	function S:Stats()
+		return { sold = self._sold, kept = self._kept }
+	end
+
+	function S:Start()
+		if self.Hub.Remote:IsDegraded("sell") then
+			self:Notify("sell remote missing", "err")
 			return
 		end
-		if not self:Merchant() then self:Notify("no merchant", "warn") return end
-		for _, f in ipairs(todo) do
-			self.Hub.Remote:Fire("sell", f.ref) self._sold += 1
-			task.wait(math.random() * 0.08 + 0.06)
-		end
-	end
-	function S:Start()
-		if self.State then return end
-		if self.Hub.Remote:IsDegraded("sell") then self:Notify("sell remote missing", "error") return end
 		self.State = true
 		self._rec = self.Hub:Spawn(function()
 			while self._rec and self._rec.alive do
-				pcall(self.RunOnce, self)
-				local deadline = os.clock() + self:Flag("interval", 12)
-				while self._rec and self._rec.alive and os.clock() < deadline do RS.Heartbeat:Wait() end
+				local ok, err = pcall(self.RunOnce, self)
+				if not ok then self.Hub:Warn("sell", tostring(err)) end
+				if self._rec and not self._rec.alive then break end
+				task.wait(self:Flag("interval", 12))
 			end
 		end)
 		self:Notify("auto sell on", "ok")
 	end
+
 	function S:Stop()
-		if not self.State then return end
 		self.State = false
-		if self._rec then self.Hub:Kill(self._rec) self._rec = nil end
+		self.Hub:Kill(self._rec)
+		self._rec = nil
+		self:Notify("auto sell off", "warn")
 	end
-	function S:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return S
+
+	function S:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	S.Hub = Hub
+	Hub.Mods["modules/sell"] = S
 end)
 
--- ============ modules/teleport ============
-Hub:Define("modules/teleport", function()
+-- ================= modules/teleport =================
+Hub:Define("modules/teleport", function(Hub)
 	local T = {}
-	T.Regions = {
-		Moosewood = { anchor = Vector3.new(345, 12, 322), points = {
-			{ name = "Dock", pos = Vector3.new(352, 8, 318) }, { name = "Merchant", pos = Vector3.new(318, 10, 344) } } },
-		["Roslit Bay"] = { anchor = Vector3.new(-1450, 30, 780), points = {
-			{ name = "Pier", pos = Vector3.new(-1442, 26, 802) }, { name = "Merchant", pos = Vector3.new(-1470, 28, 766) } } },
-		["Roslit Volcano"] = { anchor = Vector3.new(-1600, 120, 620), points = {
-			{ name = "Rim", pos = Vector3.new(-1594, 132, 634) }, { name = "Vent", pos = Vector3.new(-1612, 96, 604) } } },
-		["Snowcap Island"] = { anchor = Vector3.new(2600, 60, -1200), points = {
-			{ name = "Peak", pos = Vector3.new(2588, 74, -1188) }, { name = "Shore", pos = Vector3.new(2640, 14, -1240) } } },
-		Sunstone = { anchor = Vector3.new(1800, 20, 3400), points = {
-			{ name = "Beach", pos = Vector3.new(1794, 12, 3392) }, { name = "Ruins", pos = Vector3.new(1840, 26, 3450) } } },
-		Terrapin = { anchor = Vector3.new(-3200, 18, -800), points = {
-			{ name = "Shell", pos = Vector3.new(-3188, 22, -786) }, { name = "Spring", pos = Vector3.new(-3240, 10, -840) } } },
-		["Ancient Isle"] = { anchor = Vector3.new(4600, 40, 2100), points = {
-			{ name = "Archives", pos = Vector3.new(4612, 44, 2088) }, { name = "Anvil", pos = Vector3.new(4590, 42, 2130) } } },
-		["Forsaken Shores"] = { anchor = Vector3.new(-900, 14, -2600), points = {
-			{ name = "Dock", pos = Vector3.new(-888, 10, -2588) }, { name = "Merchant", pos = Vector3.new(-930, 12, -2640) } } },
-		Mushgrove = { anchor = Vector3.new(1200, 26, -3000), points = {
-			{ name = "Grove", pos = Vector3.new(1190, 30, -2988) }, { name = "Spores", pos = Vector3.new(1240, 18, -3040) } } },
-		["Toxic Grove"] = { anchor = Vector3.new(2400, 34, -3600), points = {
-			{ name = "Basin", pos = Vector3.new(2388, 26, -3588) }, { name = "Merchant", pos = Vector3.new(2430, 36, -3640) } } },
-		["Desolate Deep"] = { anchor = Vector3.new(0, -320, 5200), points = {
-			{ name = "Shelf", pos = Vector3.new(12, -310, 5188) }, { name = "Trench", pos = Vector3.new(-40, -420, 5240) } } },
-		["The Depths"] = { anchor = Vector3.new(0, -780, 6400), points = {
-			{ name = "Gate", pos = Vector3.new(10, -770, 6388) }, { name = "Maw", pos = Vector3.new(-30, -860, 6440) } } },
-		["Brine Pool"] = { anchor = Vector3.new(600, -640, 5600), points = {
-			{ name = "Surface", pos = Vector3.new(592, -630, 5592) }, { name = "Floor", pos = Vector3.new(640, -720, 5640) } } },
-		Atlantis = { anchor = Vector3.new(-2200, -520, 4900), points = {
-			{ name = "Plaza", pos = Vector3.new(-2188, -512, 4888) }, { name = "Vault", pos = Vector3.new(-2240, -560, 4940) } } },
-		["Northern Summit"] = { anchor = Vector3.new(3400, 340, -2200), points = {
-			{ name = "Ridge", pos = Vector3.new(3388, 350, -2188) }, { name = "Cairn", pos = Vector3.new(3440, 330, -2240) } } },
-		["Abyssal Zenith"] = { anchor = Vector3.new(-1200, -980, 7200), points = {
-			{ name = "Throne", pos = Vector3.new(-1188, -970, 7188) }, { name = "Void", pos = Vector3.new(-1240, -1040, 7240) } } },
-		["Calm Zone"] = { anchor = Vector3.new(5200, 8, -400), points = {
-			{ name = "Shallows", pos = Vector3.new(5188, 4, -388) }, { name = "Marker", pos = Vector3.new(5240, 10, -440) } } },
-		["Mariana's Veil"] = { anchor = Vector3.new(0, -1200, 8800), points = {
-			{ name = "Curtain", pos = Vector3.new(12, -1190, 8788) }, { name = "Floor", pos = Vector3.new(-40, -1280, 8840) } } },
-		["Luminescent Cavern"] = { anchor = Vector3.new(1600, -260, 6600), points = {
-			{ name = "Glow", pos = Vector3.new(1588, -250, 6588) }, { name = "Pool", pos = Vector3.new(1640, -300, 6640) } } },
+
+	T.Points = {
+		Moosewood = Vector3.new(310, 6, 330),
+		Roslit = Vector3.new(-200, 8, 260),
+		Snowcap = Vector3.new(1200, 60, 700),
+		Desolate = Vector3.new(-900, 20, -700),
 	}
-	T.Waypoints = {
-		{ name = "Merchant", pos = Vector3.new(318, 10, 344) }, { name = "Pierre", pos = Vector3.new(342, 9, 330) },
-		{ name = "Travelling Merchant", pos = Vector3.new(-1470, 28, 766) },
-		{ name = "Ancient Archives Anvil", pos = Vector3.new(4590, 42, 2130) },
-	}
-	function T:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function T:Flag(k, d)
+		return self.Hub:Flag("tp." .. k, d)
 	end
+
 	function T:Names()
-		local o = {}
-		for k in pairs(self.Regions) do table.insert(o, k) end
-		table.sort(o)
-		return o
+		local out = {}
+		for name in pairs(self.Points) do table.insert(out, name) end
+		table.sort(out)
+		return out
 	end
-	function T:Points(r)
-		local e = self.Regions[r]
-		local o = {}
-		for _, row in ipairs(e and e.points or {}) do table.insert(o, row.name) end
-		return o
+
+	function T:Point(name)
+		return self.Points[name]
 	end
-	function T:Pos(region, point)
-		local e = self.Regions[region] if not e then return nil end
-		if not point then return e.anchor end
-		for _, row in ipairs(e.points) do if row.name == point then return row.pos end end
-		return e.anchor
-	end
-	function T:Land(pos, lerp)
-		local root = self.Hub.Char:Root() if not root then return false end
-		local goal = CFrame.new(pos + Vector3.new(0, 4, 0))
-		if lerp and self.Hub:Flag("tp.lerp", false) then
-			local start, dur, t = root.CFrame, self.Hub:Flag("tp.lerpTime", 0.6), 0
-			while t < dur do
-				local dt = RS.Heartbeat:Wait() t += dt
-				root.CFrame = start:Lerp(goal, math.clamp(t / dur, 0, 1))
-			end
-		end
-		root.CFrame = goal
-		return true
-	end
-	function T:Go(region, point)
-		if self._busy then return end
-		local pos = self:Pos(region, point)
-		if not pos then self:Notify("unknown region " .. tostring(region), "warn") return end
-		self._busy = true
-		local ok = pcall(self.Land, self, pos, self.Hub:Flag("tp.lerp", false))
-		self._busy = false
-		self:Notify(ok and ("tp %s/%s"):format(region, point or "anchor") or "tp failed", ok and "ok" or "error")
-	end
-	function T:GoWaypoint(name)
-		for _, row in ipairs(self.Waypoints) do
-			if row.name == name then pcall(self.Land, self, row.pos, false) return end
+
+	function T:Go(vec)
+		local root = self.Hub.Char:Root()
+		if not root or not vec then return end
+		if self:Flag("lerp", false) then
+			local start = root.CFrame
+			local target = CFrame.new(vec)
+			local alpha = 0
+			local conn = RunService.RenderStepped:Connect(function(dt)
+				alpha = math.min(alpha + dt * 3, 1)
+				root.CFrame = start:Lerp(target, alpha)
+				if alpha >= 1 then conn:Disconnect() end
+			end)
+		else
+			root.CFrame = CFrame.new(vec)
 		end
 	end
-	function T:Start() self.State = true end
-	function T:Stop() self.State = false self._busy = false end
-	function T:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return T
+
+	function T:Land()
+		local root = self.Hub.Char:Root()
+		if not root then return end
+		local ray = RaycastParams.new()
+		ray.FilterDescendantsInstances = { LP.Character }
+		ray.FilterType = Enum.RaycastFilterType.Exclude
+		local hit = workspace:Raycast(root.Position, Vector3.new(0, -400, 0), ray)
+		if hit then
+			root.CFrame = CFrame.new(hit.Position + Vector3.new(0, 4, 0))
+		end
+	end
+
+	function T:Start()
+		self.State = true
+	end
+
+	function T:Stop()
+		self.State = false
+	end
+
+	T.Hub = Hub
+	Hub.Mods["modules/teleport"] = T
 end)
 
--- ============ modules/esp ============
-Hub:Define("modules/esp", function()
+-- ================= modules/esp =================
+Hub:Define("modules/esp", function(Hub)
 	local E = {}
-	E._live, E._n = {}, 0
+
 	E.Cats = {
-		fish = { color = Color3.fromRGB(90, 200, 255) }, crate = { color = Color3.fromRGB(255, 190, 60) },
-		chest = { color = Color3.fromRGB(255, 120, 40) }, relic = { color = Color3.fromRGB(200, 120, 255) },
-		npc = { color = Color3.fromRGB(120, 255, 160) }, player = { color = Color3.fromRGB(255, 255, 255) },
+		fish = { match = { "fish" }, color = Color3.fromRGB(120, 220, 255) },
+		merchant = { match = { "merchant", "shop" }, color = Color3.fromRGB(255, 210, 90) },
+		player = { match = {}, color = Color3.fromRGB(160, 255, 160) },
 	}
-	local CAP = 300
-	local MATCH = { fish = { "fish", "shadow" }, crate = { "crate", "cargo" }, chest = { "chest", "treasure" },
-		relic = { "relic", "artifact" }, npc = { "npc", "merchant", "pierre" } }
-	local DRAW = type(Drawing) == "table" and type(Drawing.new) == "function"
-	function E:Flag(k, d) return self.Hub:Flag("esp." .. k, d) end
-	function E:On_(c) return self:Flag("on." .. c, c ~= "player") end
-	function E:Colour(c)
-		local v = self:Flag("color." .. c, nil)
-		if typeof(v) == "Color3" then return v end
-		return self.Cats[c].color
+
+	E.Colours = {
+		fish = Color3.fromRGB(120, 220, 255),
+		merchant = Color3.fromRGB(255, 210, 90),
+		player = Color3.fromRGB(160, 255, 160),
+	}
+
+	function E:Flag(k, d)
+		return self.Hub:Flag("esp." .. k, d)
 	end
-	function E:Classify(obj)
-		local n = obj.Name:lower()
-		for cat, needles in pairs(MATCH) do
-			for _, needle in ipairs(needles) do if n:find(needle, 1, true) then return cat end end
-		end
-		if obj:IsA("Player") then return "player" end
-		if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then return "npc" end
-		return nil
+
+	function E:Colour(cat)
+		return self:Flag("color." .. cat, nil) or self.Colours[cat]
 	end
-	function E:Anchor(obj)
-		if obj:IsA("BasePart") then return obj end
-		if obj:IsA("Model") then return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart") end
-		return nil
+
+	function E:Count()
+		local n = 0
+		for _ in pairs(self._drawn or {}) do n = n + 1 end
+		return n
 	end
-	function E:InFov(pos, root)
-		local fov = self:Flag("fov", 0) if fov <= 0 or not root then return true end
-		local cam = workspace.CurrentCamera if not cam then return true end
-		local a = math.deg(math.acos(math.clamp((pos - cam.CFrame.Position).Unit:Dot(cam.CFrame.LookVector), -1, 1)))
-		return a <= fov * 0.5
-	end
-	function E:Create(obj, cat)
-		local a = self:Anchor(obj) if not a then return nil end
-		local col = self:Colour(cat)
-		local r = { obj = obj, anchor = a }
-		if DRAW then
-			r.box = Drawing.new("Square") r.box.Filled = false r.box.Thickness = 1 r.box.Color = col
-			r.trace = Drawing.new("Line") r.trace.Thickness = 1 r.trace.Color = col
-			r.text = Drawing.new("Text") r.text.Size = 13 r.text.Outline = true r.text.Color = col
-		else
-			local bb = Instance.new("BillboardGui")
-			bb.Name, bb.AlwaysOnTop = "FischESP", true
-			bb.Size, bb.StudsOffset, bb.Adornee = UDim2.fromOffset(140, 26), Vector3.new(0, 3, 0), a
-			local l = Instance.new("TextLabel")
-			l.Size, l.BackgroundTransparency = UDim2.fromScale(1, 1), 1
-			l.TextColor3, l.TextStrokeTransparency, l.TextScaled = col, 0, true
-			l.Font, l.Parent, bb.Parent = Enum.Font.GothamBold, bb, a
-			r.gui, r.label = bb, l
-		end
-		return r
-	end
-	function E:Destroy(r)
-		if not r then return end
-		for _, k in ipairs({ "box", "trace", "text" }) do
-			if r[k] then pcall(function() r[k]:Remove() end) end
-		end
-		if r.gui then pcall(function() r.gui:Destroy() end) end
-	end
-	function E:Collect()
-		local out, seen = {}, {}
-		if self:On_("player") then
-			for _, pl in ipairs(P:GetPlayers()) do
-				if pl ~= LP and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
-					table.insert(out, { obj = pl.Character, cat = "player" })
-				end
+
+	function E:Classify(inst)
+		local name = inst.Name:lower()
+		for cat, def in pairs(self.Cats) do
+			for _, m in ipairs(def.match) do
+				if name:find(m, 1, true) then return cat end
 			end
 		end
-		for _, obj in ipairs(workspace:GetDescendants()) do
-			if (obj:IsA("Model") or obj:IsA("BasePart")) and not seen[obj] then
-				local cat = self:Classify(obj)
-				if cat and cat ~= "player" and self:On_(cat) then
-					seen[obj] = true table.insert(out, { obj = obj, cat = cat })
-				end
+	end
+
+	function E:Collect()
+		local out = {}
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("Model") or d:IsA("BasePart") then
+				local cat = self:Classify(d)
+				if cat then table.insert(out, { obj = d, cat = cat }) end
+			end
+		end
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP and p.Character then
+				table.insert(out, { obj = p.Character, cat = "player" })
 			end
 		end
 		return out
 	end
+
+	function E:On_(cat)
+		return self:Flag("on." .. cat, false)
+	end
+
+	function E:Create(item)
+		local box
+		if Drawing then
+			box = Drawing.new("Square")
+			box.Thickness = 1
+			box.Filled = false
+			box.Color = self:Colour(item.cat)
+			box.Visible = false
+		else
+			box = Instance.new("BillboardGui")
+			box.Size = UDim2.new(0, 40, 0, 40)
+			box.AlwaysOnTop = true
+			local frame = Instance.new("Frame")
+			frame.Size = UDim2.new(1, 0, 1, 0)
+			frame.BackgroundTransparency = 1
+			frame.BorderSizePixel = 1
+			frame.BorderColor3 = self:Colour(item.cat)
+			frame.Parent = box
+		end
+		return box
+	end
+
+	function E:Destroy(box)
+		if not box then return end
+		if typeof(box) == "Instance" then box:Destroy() else box:Remove() end
+	end
+
+	function E:Draw(item, box)
+		local root = item.obj:IsA("Model") and item.obj:FindFirstChild("HumanoidRootPart")
+			or item.obj:FindFirstChild("HumanoidRootPart")
+		if not root then
+			root = item.obj:IsA("BasePart") and item.obj or nil
+		end
+		if not root then return false end
+		local pos, onScreen = CAM:WorldToViewportPoint(root.Position)
+		if not onScreen then
+			if Drawing and box.Visible ~= nil then box.Visible = false end
+			return false
+		end
+		if Drawing then
+			local scale = 1000 / math.max(pos.Z, 1)
+			box.Size = Vector2.new(scale * 0.6, scale)
+			box.Position = Vector2.new(pos.X - box.Size.X / 2, pos.Y - box.Size.Y / 2)
+			box.Visible = true
+		else
+			box.Adornee = root
+		end
+		return true
+	end
+
 	function E:Step()
-		local root = self.Hub.Char:Root() local cam = workspace.CurrentCamera
-		if not root or not cam then return end
-		local budget = math.min(self:Flag("cap", CAP), CAP)
-		local maxD = self:Flag("maxDistance", 600)
-		local want, n = {}, 0
-		for _, e in ipairs(self:Collect()) do
-			if n >= budget then break end
-			local a = self:Anchor(e.obj)
-			if a then
-				local d = (a.Position - root.Position).Magnitude
-				if d <= maxD and self:InFov(a.Position, root) then
-					local r = self._live[e.obj]
-					if not r then r = self:Create(e.obj, e.cat) self._live[e.obj] = r end
-					if r then
-						want[e.obj] = true n += 1 r.dist = d
-						r.txt = self:Flag("names", true) and ("%s [%dm]"):format(e.obj.Name, math.floor(d)) or ""
-					end
+		local seen = {}
+		for _, item in ipairs(self:Collect()) do
+			if self:On_(item.cat) then
+				local box = self._drawn[item.obj]
+				if not box then
+					box = self:Create(item)
+					self._drawn[item.obj] = box
 				end
+				if Drawing then
+					box.Color = self:Colour(item.cat)
+				elseif box and box:FindFirstChild("Frame") then
+					box.Frame.BorderColor3 = self:Colour(item.cat)
+				end
+				if self:Draw(item, box) then seen[item.obj] = true end
 			end
 		end
-		for obj, r in pairs(self._live) do
-			if not want[obj] then self:Destroy(r) self._live[obj] = nil end
-		end
-		local vp = cam.ViewportSize
-		self._n = 0
-		for _, r in pairs(self._live) do
-			local a = r.anchor
-			if a and a.Parent then
-				local pt, on = cam:WorldToViewportPoint(a.Position)
-				local vis = on and pt.Z > 0
-				if r.box then
-					r.box.Visible = vis and self:Flag("boxes", true)
-					r.trace.Visible = vis and self:Flag("tracers", true)
-					r.text.Visible = vis and self:Flag("names", true)
-					if vis then
-						local h = math.clamp(1400 / math.max(r.dist or 1, 1), 12, 220)
-						local w = h * 0.5
-						r.box.Size = Vector2.new(w, h)
-						r.box.Position = Vector2.new(pt.X - w * 0.5, pt.Y - h * 0.5)
-						r.trace.From = Vector2.new(vp.X * 0.5, vp.Y)
-						r.trace.To = Vector2.new(pt.X, pt.Y + h * 0.5)
-						r.text.Position = Vector2.new(pt.X + w * 0.6, pt.Y - h * 0.5)
-						r.text.Text = r.txt
-					end
-				elseif r.gui then
-					r.gui.Enabled = vis
-					if r.label then r.label.Text = r.txt end
-				end
-				self._n += 1
-			else
-				self:Destroy(r) self._live[r.obj] = nil
+		for obj, box in pairs(self._drawn) do
+			if not seen[obj] then
+				self:Destroy(box)
+				self._drawn[obj] = nil
 			end
 		end
 	end
+
 	function E:Start()
-		if self.State then return end
 		self.State = true
+		self._drawn = self._drawn or {}
 		self._rec = self.Hub:Spawn(function()
-			local last = os.clock()
+			local last = 0
 			while self._rec and self._rec.alive do
 				if os.clock() - last >= self:Flag("refresh", 0.25) then
 					last = os.clock()
 					local ok, err = pcall(self.Step, self)
 					if not ok then self.Hub:Warn("esp", tostring(err)) end
 				end
-				RS.Heartbeat:Wait()
+				if self._rec and not self._rec.alive then break end
+				RunService.Heartbeat:Wait()
 			end
 		end)
+		self:Notify("esp on", "ok")
 	end
+
 	function E:Stop()
-		if not self.State then return end
 		self.State = false
-		if self._rec then self.Hub:Kill(self._rec) self._rec = nil end
-		for obj, r in pairs(self._live) do self:Destroy(r) self._live[obj] = nil end
-		self._n = 0
+		self.Hub:Kill(self._rec)
+		self._rec = nil
+		for obj, box in pairs(self._drawn or {}) do
+			self:Destroy(box)
+			self._drawn[obj] = nil
+		end
+		self:Notify("esp off", "warn")
 	end
-	function E:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	function E:Count() return self._n end
-	return E
+
+	function E:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	E.Hub = Hub
+	Hub.Mods["modules/esp"] = E
 end)
 
--- ============ modules/shop ============
-Hub:Define("modules/shop", function()
+-- ================= modules/shop =================
+Hub:Define("modules/shop", function(Hub)
 	local S = {}
-	S.Presets = {
-		Luck = { "Weird Algae", "Night Shrimp", "Super Flakes" },
-		Lure = { "Rapid Bait", "Swift Worms", "Flash Minnow" },
-		Resilience = { "Sturdy Kelp", "Iron Chum", "Rock Grub" },
-		Progress = { "Coral Chunk", "Deep Squid", "Abyss Paste" },
-	}
-	function S:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function S:Notify(t, k)
+		self.Hub:Notify("Shop", t, k)
 	end
-	function S:Store() return LP:FindFirstChild("Shop") or LP:FindFirstChild("StoreData") end
-	function S:List()
+
+	function S:Store()
+		local st = workspace:FindFirstChild("Shop")
+		if not st then return end
 		local out = {}
-		local s = self:Store() if not s then return out end
-		for _, item in ipairs(s:GetChildren()) do
-			local kind = item:GetAttribute("Kind") or item:GetAttribute("ItemType")
-			if kind then
-				table.insert(out, {
-					ref = item, name = item.Name, kind = kind, price = tonumber(item:GetAttribute("Price")) or 0,
-					luck = tonumber(item:GetAttribute("Luck")) or 0, owned = item:GetAttribute("Owned") == true,
-				})
+		for _, d in ipairs(st:GetDescendants()) do
+			if d:IsA("Model") then
+				local price = d:GetAttribute("Price")
+				if price then
+					table.insert(out, {
+						name = d.Name,
+						ref = d,
+						price = price,
+						owned = d:GetAttribute("Owned") == true,
+						kind = d:GetAttribute("Kind") or "Rod",
+					})
+				end
 			end
 		end
 		return out
 	end
-	function S:Sort(list, mode)
+
+	function S:List()
+		return self:Store() or {}
+	end
+
+	function S:Sort(list, by)
 		table.sort(list, function(a, b)
-			if a.owned ~= b.owned then return not a.owned end
-			if mode == "luck" then return a.luck > b.luck end
+			if by == "name" then return a.name < b.name end
 			return a.price < b.price
 		end)
 		return list
 	end
+
 	function S:Cash()
-		local s = LP:FindFirstChild("Stats") or LP:FindFirstChild("PlayerStats")
-		if not s then return 0 end
-		return tonumber(s:GetAttribute("Cash")) or tonumber(s:GetAttribute("Coins")) or 0
+		local stats = LP:FindFirstChild("leaderstats")
+		local cash = stats and stats:FindFirstChild("Cash")
+		return cash and cash.Value or 0
 	end
-	function S:Buy(item, equip)
+
+	function S:Buy(item, quiet)
 		if not item then return false end
-		if item.owned then
-			if equip then self.Hub.Remote:Fire("equipRod", item.ref) end
-			return true
-		end
-		if self:Cash() < item.price then self:Notify("cannot afford " .. item.name, "warn") return false end
 		local ok = self.Hub.Remote:Fire("buy", item.ref)
-		if ok and equip then task.wait(0.25) self.Hub.Remote:Fire("equipRod", item.ref) end
+		if ok and not quiet then self:Notify("bought " .. item.name, "ok") end
 		return ok
 	end
-	function S:BuyPreset(kind)
-		local names = self.Presets[kind] if not names then return end
-		for _, want in ipairs(names) do
-			for _, item in ipairs(self:List()) do
-				if item.name == want and not item.owned then self:Buy(item, false) task.wait(0.2) break end
+
+	function S:BestAffordable()
+		local best
+		for _, i in ipairs(self:List()) do
+			if not i.owned and i.kind ~= "Bait" and i.price <= self:Cash() then
+				if not best or i.price > best.price then best = i end
 			end
 		end
-		self:Notify("preset bought " .. kind, "ok")
+		return best
 	end
-	function S:EquipPreset(kind)
-		local names = self.Presets[kind] if not names then return end
-		local bag = LP:FindFirstChild("Backpack") if not bag then return end
-		for _, want in ipairs(names) do
-			local tool = bag:FindFirstChild(want)
-			if tool then self.Hub.Remote:Fire("equipBait", tool) self:Notify("bait " .. want, "ok") return end
+
+	function S:BuyPreset(name)
+		for _, i in ipairs(self:List()) do
+			if i.name == name then return self:Buy(i) end
 		end
-		self:Notify("no bait for " .. kind, "warn")
+		return false
 	end
-	function S:Start() self.State = true end
-	function S:Stop() self.State = false end
-	function S:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return S
+
+	function S:EquipPreset(name)
+		for _, i in ipairs(self:List()) do
+			if i.name == name then
+				return self.Hub.Remote:Fire("equip", i.ref)
+			end
+		end
+		return false
+	end
+
+	function S:Start()
+		self.State = true
+	end
+
+	function S:Stop()
+		self.State = false
+	end
+
+	function S:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	S.Hub = Hub
+	Hub.Mods["modules/shop"] = S
 end)
 
--- ============ modules/misc ============
-Hub:Define("modules/misc", function()
+-- ================= modules/misc =================
+Hub:Define("modules/misc", function(Hub)
 	local M = {}
-	local FLY = 70
-	function M:Flag(k, d) return self.Hub:Flag("misc." .. k, d) end
-	function M:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	function M:Flag(k, d)
+		return self.Hub:Flag("misc." .. k, d)
 	end
-	function M:Speed(v) self.Hub.Char:Take() local h = self.Hub.Char:Humanoid() if h then h.WalkSpeed = v end end
-	function M:Jump(v)
-		self.Hub.Char:Take() local h = self.Hub.Char:Humanoid()
-		if h then h.UseJumpPower = true h.JumpPower = v end
-	end
-	function M:Unclip()
-		local m = LP.Character if not m then return end
-		for _, part in ipairs(m:GetDescendants()) do
-			if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
-		end
-	end
-	function M:Noclip(on)
-		if not on then
-			local m = LP.Character
-			if m then
-				for _, part in ipairs(m:GetDescendants()) do
-					if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then part.CanCollide = true end
-				end
-			end
-			return
-		end
-		self._clip = self.Hub:On(RS.Stepped, function() self:Unclip() end)
-	end
-	function M:InfJump(on)
-		if not on then
-			if self._jump then self._jump:Disconnect() self._jump = nil end
-			return
-		end
-		self._jump = self.Hub:On(UIS.JumpRequest, function()
-			local h = self.Hub.Char:Humanoid()
-			if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
-		end)
-	end
+
 	function M:AntiAfk(on)
-		if not on then
-			if self._afk then self._afk:Disconnect() self._afk = nil end
-			return
+		if on then
+			if self._afk then return end
+			self._afk = self.Hub:On(LP.Idled, function()
+				VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+				task.wait(0.1)
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			end)
+		else
+			if self._afk then
+				pcall(function() self._afk:Disconnect() end)
+				self._afk = nil
+			end
 		end
-		if self._afk then return end
-		self._afk = self.Hub:On(LP.Idled, function()
-			pcall(function() VU:CaptureController() VU:ClickButton2(Vector2.new()) end)
-		end)
 	end
+
 	function M:Fly(on)
 		if not on then
-			if self._fly then self.Hub:Kill(self._fly) self._fly = nil end
-			local root = self.Hub.Char:Root() local h = self.Hub.Char:Humanoid()
-			if h then h.PlatformStand = false end
-			if root then
-				local b = root:FindFirstChild("FischFly")
-				if b then b:Destroy() end
-			end
+			self.Hub:Kill(self._fly)
+			self._fly = nil
+			local root = self.Hub.Char:Root()
+			if root then root.CFrame = root.CFrame end
 			return
 		end
-		local root = self.Hub.Char:Root() local h = self.Hub.Char:Humanoid()
-		if not root or not h then return end
-		h.PlatformStand = true
-		local body = Instance.new("BodyVelocity")
-		body.Name, body.MaxForce, body.Velocity, body.Parent = "FischFly", Vector3.new(1e5, 1e5, 1e5), Vector3.zero, root
 		self._fly = self.Hub:Spawn(function()
-			local cam = workspace.CurrentCamera
+			local vel = Instance.new("BodyVelocity")
+			vel.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+			vel.Velocity = Vector3.zero
+			local root = self.Hub.Char:Root()
+			if not root then return end
+			vel.Parent = root
 			while self._fly and self._fly.alive do
-				RS.Heartbeat:Wait()
 				local move = Vector3.zero
-				if UIS:IsKeyDown(Enum.KeyCode.W) then move += cam.CFrame.LookVector end
-				if UIS:IsKeyDown(Enum.KeyCode.S) then move -= cam.CFrame.LookVector end
-				if UIS:IsKeyDown(Enum.KeyCode.A) then move -= cam.CFrame.RightVector end
-				if UIS:IsKeyDown(Enum.KeyCode.D) then move += cam.CFrame.RightVector end
-				if UIS:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.yAxis end
-				if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.yAxis end
-				if move.Magnitude > 0 then move = move.Unit end
-				body.Velocity = move * FLY
+				local cf = CAM.CFrame
+				if UserInputService:IsKeyDown(Enum.KeyCode.W) then move += cf.LookVector end
+				if UserInputService:IsKeyDown(Enum.KeyCode.S) then move -= cf.LookVector end
+				if UserInputService:IsKeyDown(Enum.KeyCode.A) then move -= cf.RightVector end
+				if UserInputService:IsKeyDown(Enum.KeyCode.D) then move += cf.RightVector end
+				if UserInputService:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.yAxis end
+				if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.yAxis end
+				vel.Velocity = move * self:Flag("flySpeed", 60)
+				if self._fly and not self._fly.alive then break end
+				RunService.Heartbeat:Wait()
 			end
+			vel:Destroy()
 		end)
 	end
-	function M:Hop()
-		local ok, body = pcall(function()
-			return game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?limit=100")
-		end)
-		if not ok then self:Notify("hop fetch failed", "error") return end
-		local dec = HS:JSONDecode(body)
-		for _, s in ipairs(dec.data or {}) do
-			if s.id ~= game.JobId and s.playing < s.maxPlayers then
-				pcall(function() TS:TeleportToPlaceInstance(game.PlaceId, s.id, LP) end)
-				return
+
+	function M:Noclip(on)
+		self._noclip = on
+		if self._noclip then
+			self.Hub:On(RunService.Stepped, function()
+				if not self._noclip then return end
+				local char = LP.Character
+				if not char then return end
+				for _, p in ipairs(char:GetDescendants()) do
+					if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+				end
+			end)
+		end
+	end
+
+	function M:HidePlayers(on)
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LP and p.Character then
+				for _, d in ipairs(p.Character:GetDescendants()) do
+					if d:IsA("BasePart") then d.LocalTransparencyModifier = on and 1 or 0 end
+				end
 			end
 		end
-		self:Notify("no open server", "warn")
 	end
-	function M:Rejoin() pcall(function() TS:Teleport(game.PlaceId, LP) end) end
-	function M:AutoEvent()
-		if self._ev then self.Hub:Kill(self._ev) self._ev = nil return end
+
+	function M:AutoEvent(on)
+		if not on then
+			self.Hub:Kill(self._ev)
+			self._ev = nil
+			return
+		end
 		self._ev = self.Hub:Spawn(function()
 			while self._ev and self._ev.alive do
-				local hit = false
-				for _, obj in ipairs(workspace:GetDescendants()) do
-					if obj:GetAttribute("Event") or obj.Name:lower():find("event", 1, true) then
-						local a = obj:IsA("BasePart") and obj or (obj:IsA("Model") and obj.PrimaryPart)
-						local root = self.Hub.Char:Root()
-						if a and root then root.CFrame = CFrame.new(a.Position + Vector3.new(0, 5, 0)) hit = true break end
-					end
+				local ev = workspace:FindFirstChild("Events") or workspace:FindFirstChild("Event")
+				if ev then
+					local root = self.Hub.Char:Root()
+					local target = ev:FindFirstChildWhichIsA("BasePart")
+					if root and target then root.CFrame = target.CFrame end
 				end
-				if not hit then self:Notify("no event", "info") end
-				task.wait(6)
+				if self._ev and not self._ev.alive then break end
+				task.wait(2)
 			end
 		end)
 	end
-	function M:AutoQuest()
-		if self._q then self.Hub:Kill(self._q) self._q = nil return end
+
+	function M:AutoQuest(on)
+		if not on then
+			self.Hub:Kill(self._q)
+			self._q = nil
+			return
+		end
 		self._q = self.Hub:Spawn(function()
 			while self._q and self._q.alive do
-				for _, obj in ipairs(workspace:GetDescendants()) do
-					if obj:GetAttribute("Quest") or obj.Name:lower():find("quest", 1, true) then
-						local a = obj:IsA("BasePart") and obj or (obj:IsA("Model") and obj.PrimaryPart)
-						local root = self.Hub.Char:Root()
-						if a and root then
-							self.Hub.Remote:Fire("claim")
-							root.CFrame = CFrame.new(a.Position + Vector3.new(0, 5, 0))
-							break
-						end
-					end
+				local q = workspace:FindFirstChild("Quest")
+				if q then
+					local root = self.Hub.Char:Root()
+					local target = q:FindFirstChildWhichIsA("BasePart")
+					if root and target then root.CFrame = target.CFrame end
 				end
-				task.wait(4)
+				if self._q and not self._q.alive then break end
+				task.wait(2)
 			end
 		end)
 	end
-	function M:Bestiary()
-		local b = LP:FindFirstChild("Bestiary") if not b then self:Notify("no bestiary", "warn") return end
-		local miss = 0
-		for _, e in ipairs(b:GetChildren()) do if e:GetAttribute("Caught") ~= true then miss += 1 end end
-		self:Notify(("bestiary missing %d"):format(miss), "info")
+
+	function M:Reapply()
+		local h = self.Hub.Char:Humanoid()
+		if not h then return end
+		h.WalkSpeed = self:Flag("speed", 16)
+		h.JumpPower = self:Flag("jump", 50)
+		if self._noclip then self:Noclip(true) end
 	end
-	function M:Fps() return math.floor(1 / math.max(RS.Heartbeat:Wait(), 1 / 240)) end
-	function M:Ping()
-		local s = game:GetService("Stats").Network.ServerStatsItem
-		local ok, v = pcall(function() return s["Data Ping"]:GetValue() end)
-		if ok then return math.floor(v) end
-		return 0
-	end
-	function M:HidePlayers(on)
-		for _, pl in ipairs(P:GetPlayers()) do
-			if pl ~= LP and pl.Character then
-				for _, part in ipairs(pl.Character:GetDescendants()) do
-					if part:IsA("BasePart") then part.LocalTransparencyModifier = on and 1 or 0 end
-				end
-			end
-		end
-	end
+
 	function M:Start()
-		if self.State then return end
 		self.State = true
-		self.Hub.Char:OnReapply(function()
-			if self:Flag("speedOn", false) then self:Speed(self:Flag("speed", 40)) end
-			if self:Flag("jumpOn", false) then self:Jump(self:Flag("jump", 90)) end
-			if self:Flag("noclip", false) then self:Noclip(true) end
-		end)
+		self:AntiAfk(true)
+		self.Hub.Char:OnReapply(function() self:Reapply() end)
 	end
+
 	function M:Stop()
-		if not self.State then return end
 		self.State = false
-		self:Fly(false) self:Noclip(false) self:InfJump(false) self:AntiAfk(false)
-		if self._ev then self.Hub:Kill(self._ev) self._ev = nil end
-		if self._q then self.Hub:Kill(self._q) self._q = nil end
-		self.Hub.Char:RestoreAll()
+		self:AntiAfk(false)
+		self:Fly(false)
+		self:AutoEvent(false)
+		self:AutoQuest(false)
 	end
-	function M:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return M
+
+	M.Hub = Hub
+	Hub.Mods["modules/misc"] = M
 end)
 
--- ============ modules/webhook ============
-Hub:Define("modules/webhook", function()
+-- ================= modules/webhook =================
+Hub:Define("modules/webhook", function(Hub)
 	local W = {}
-	W._q, W._sent, W._drop = {}, 0, 0
-	local LIMIT, WINDOW = 5, 2
-	function W:Flag(k, d) return self.Hub:Flag("wh." .. k, d) end
-	function W:Notify(t, tier)
-		local n = self.Hub.Mods["util/notify"]
-		if n and n.Push then pcall(n.Push, n, t, tier or "info") end
+
+	W.Queue = {}
+
+	function W:Flag(k, d)
+		return self.Hub:Flag("wh." .. k, d)
 	end
-	function W:Colour(r)
-		local c = self.Hub.Math.Color[r] if not c then return 9807270 end
-		return math.floor(c.R * 255) * 65536 + math.floor(c.G * 255) * 256 + math.floor(c.B * 255)
-	end
-	function W:Enqueue(c)
-		if not self.State then return end
-		if c.rarity and not self.Hub.Math.AtLeast(c.rarity, self:Flag("minRarity", "Rare")) then return end
-		if #self._q >= 200 then self._drop += 1 return end
-		table.insert(self._q, c)
-	end
-	function W:Build(c)
-		return {
-			username = "Fisch Hub",
-			embeds = { {
-				title = c.name or "Catch", color = self:Colour(c.rarity),
-				fields = {
-					{ name = "Rarity", value = tostring(c.rarity or "?"), inline = true },
-					{ name = "Weight", value = ("%.2f kg"):format(tonumber(c.weight) or 0), inline = true },
-					{ name = "Value", value = ("C$ %s"):format(tostring(c.value or 0)), inline = true },
-					{ name = "Zone", value = tostring(c.zone or "?"), inline = true },
-					{ name = "Mutation", value = tostring(c.mutation or "none"), inline = true },
-				},
-				footer = { text = os.date("%Y-%m-%d %H:%M:%S") },
-			} },
-		}
-	end
-	function W:Post(p)
+
+	function W:Post(payload)
 		local url = self:Flag("url", "")
-		if #url < 20 then return false end
-		local ok, body = pcall(function() return HS:JSONEncode(p) end)
-		if not ok then return false end
-		local sent = pcall(function()
-			request({ Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+		if url == "" then return false end
+		if not request then return false end
+		local body = HttpService:JSONEncode(payload)
+		local ok = pcall(function()
+			request({
+				Url = url,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = body,
+			})
 		end)
-		if sent then self._sent += 1 end
-		return sent
-	end
-	function W:Drain()
-		local budget, start = LIMIT, os.clock()
-		while #self._q > 0 and budget > 0 do
-			self:Post(self:Build(table.remove(self._q, 1)))
-			budget -= 1
-			if budget == 0 then
-				while os.clock() - start < WINDOW do RS.Heartbeat:Wait() end
-				budget, start = LIMIT, os.clock()
-			end
-		end
-	end
-	function W:Test()
-		local ok = self:Post({ username = "Fisch Hub", embeds = { { title = "test", description = self.Hub.Version, color = 3447003 } } })
-		self:Notify(ok and "webhook ok" or "webhook failed", ok and "ok" or "error")
 		return ok
 	end
+
+	function W:Enqueue(kind, text)
+		if not self.State then return end
+		table.insert(self.Queue, { kind = kind, text = text, at = os.time() })
+	end
+
+	function W:Flush()
+		if #self.Queue == 0 then return end
+		local batch = self.Queue
+		self.Queue = {}
+		self:Post({
+			username = "FischHub",
+			embeds = {
+				{
+					title = "events",
+					description = table.concat((function()
+						local out = {}
+						for _, e in ipairs(batch) do
+							table.insert(out, ("`%s` %s"):format(e.kind, e.text))
+						end
+						return out
+					end)(), "\n"),
+				},
+			},
+		})
+	end
+
 	function W:Start()
-		if self.State then return end
 		self.State = true
 		self._rec = self.Hub:Spawn(function()
 			while self._rec and self._rec.alive do
-				if #self._q > 0 then pcall(self.Drain, self) end
-				RS.Heartbeat:Wait()
+				local ok, err = pcall(self.Flush, self)
+				if not ok then self.Hub:Warn("webhook", tostring(err)) end
+				if self._rec and not self._rec.alive then break end
+				task.wait(5)
 			end
 		end)
 	end
+
 	function W:Stop()
-		if not self.State then return end
 		self.State = false
-		if self._rec then self.Hub:Kill(self._rec) self._rec = nil end
+		self.Hub:Kill(self._rec)
+		self._rec = nil
 	end
-	function W:Toggle() if self.State then self:Stop() else self:Start() end return self.State end
-	return W
+
+	function W:Toggle()
+		if self.State then self:Stop() else self:Start() end
+	end
+
+	W.Hub = Hub
+	Hub.Mods["modules/webhook"] = W
 end)
 
--- ============ boot ============
-function Hub:Boot()
-	if self.Booted or self.Dead then return end
-	self.Booted = true
-	local t0 = os.clock()
-	self.Config = self:Require("core/config")
-	self.Remote = self:Require("core/remote")
-	self.Char = self:Require("core/character")
-	self.Math = self:Require("core/math")
-	self.Config:Start()
-	self.Config:LoadProfile(self.Config.Last or "default")
-	self.Remote:Start()
-	self.Char:Start()
-	self.Math:Start()
-	for _, path in ipairs(ORDER) do
-		if not CORE[path] then
-			local mod = self:Require(path)
-			if mod and mod.Start then
-				local ok, err = pcall(mod.Start, mod)
-				if not ok then self:Warn("start", path, tostring(err)) mod.State = "failed" end
-			end
-		end
-	end
-	self:BuildUI()
-	self:Log(("booted %.2fs"):format(os.clock() - t0))
-end
-
-function Hub:Unload()
-	if self.Dead then return end
-	self.Dead = true
-	for i = #ORDER, 1, -1 do
-		local mod = self.Mods[ORDER[i]]
-		if mod and mod.Stop then pcall(mod.Stop, mod) end
-	end
-	for _, rec in ipairs(self.Threads) do rec.alive = false end
-	table.clear(self.Threads)
-	for _, conn in ipairs(self.Con) do pcall(function() conn:Disconnect() end) end
-	table.clear(self.Con)
-	self:RunRestores()
-	if self.UI then pcall(self.UI.Destroy, self.UI) end
-	if self.Char then pcall(self.Char.Stop, self.Char) end
-	table.clear(self.Mods)
-	_G.FischHub = nil
-	self:Log("unloaded")
-end
-
--- ============ UI assembly ============
+-- ================= build =================
 function Hub:BuildUI()
-	local notify = self:Require("util/notify")
-	local win = self:Require("ui/window")
-	local widgets = self:Require("ui/widgets")
-	local tabs = self:Require("ui/tabs")
+	local widgets = self:Require("modules/ui/widgets")
+	local tabs = self:Require("modules/ui/tabs")
+	local win = self:Require("modules/ui/window")
 	local AF = self:Require("modules/autofish")
 	local MG = self:Require("modules/minigame")
 	local SL = self:Require("modules/sell")
@@ -1967,128 +1913,233 @@ function Hub:BuildUI()
 	local SH = self:Require("modules/shop")
 	local MS = self:Require("modules/misc")
 	local WH = self:Require("modules/webhook")
-	self.UI = win
-	widgets.Window = win
-	tabs.Window = win
+
 	win:Start()
+	self.UI = win
 
-	local names = { "Main", "Auto", "Teleports", "Shop", "ESP", "Misc", "Settings" }
-	tabs:Build(win, names)
+	local body = win:Body()
+	local names = { "Main", "Auto", "Sell", "Shop", "Teleport", "ESP", "Misc", "Settings" }
+	local build = tabs:Build(win, names)
 
-	local main = tabs:Group("Main", "Session")
-	widgets:Label(main, ("Fisch Hub %s — %s"):format(self.Version, self.Name))
+	tabs:Select("Main")
+	local main = tabs:Group("Status")
+	widgets:Label(main, "fisch hub 1.4.3")
 	widgets:Button(main, "Status snapshot", function()
-		local af = AF:State and "af:on" or "af:off"
 		local st = SL:Stats()
-		notify:Push(("%s · sold %d · esp %d"):format(af, st.sold, ES:Count()), "info")
+		local af = AF:State and "af:on" or "af:off"
+		local box = ES:Count()
+		widgets:Label(main, ("%s sold %d kept %d boxes %d"):format(af, st.sold, st.kept, box))
 	end)
-	widgets:Button(main, "Unload hub", function() self:Unload() end, win:Theme().error)
-
-	local auto = tabs:Group("Auto", "Fishing loop")
-	widgets:Toggle(auto, "Auto fish", false, function(on) AF:Toggle() end)
-	widgets:Toggle(auto, "Perfect cast only", false, function(on) self:Flag("af.perfectOnly", on) end)
-	widgets:Toggle(auto, "Disable shake", false, function(on) self:Flag("af.disableShake", on) end)
-	widgets:Toggle(auto, "Instant reel", true, function(on) self:Flag("af.instantReel", on) end)
-	widgets:Toggle(auto, "Require bait", true, function(on) self:Flag("af.requireBait", on) end)
-	widgets:Toggle(auto, "Stop on fail", false, function(on) self:Flag("af.stopOnFail", on) end)
-	widgets:Slider(auto, "Min durability", 0, 100, 15, function(v) self:Flag("af.minDurability", math.floor(v)) end)
-	widgets:Dropdown(auto, "Min rarity", self.Math.Rarity, "Trash", function(v) self:Flag("af.minRarity", v) end)
-
-	local solve = tabs:Group("Auto", "Solver")
-	widgets:Toggle(solve, "Solver", true, function(on) if on then MG:Start() else MG:Stop() end end)
-	widgets:Dropdown(solve, "Mode", { "Legit", "Blatant", "Adaptive" }, "Legit", function(v) MG:SetMode(v) end)
-	widgets:Button(solve, "Streak", function()
-		notify:Push(("streak %d"):format(MG:Streak()), "info")
+	widgets:Button(main, "Unload", function()
+		self:Unload()
 	end)
 
-	local sellG = tabs:Group("Auto", "Selling")
-	widgets:Toggle(sellG, "Auto sell", false, function(on) if on then SL:Start() else SL:Stop() end end)
-	widgets:Toggle(sellG, "Dry run", false, function(on) self:Flag("sell.dryRun", on) end)
-	widgets:Toggle(sellG, "Duplicates only", false, function(on) self:Flag("sell.duplicatesOnly", on) end)
-	widgets:Dropdown(sellG, "Keep at or above", self.Math.Rarity, "Legendary", function(v) self:Flag("sell.minRarity", v) end)
-	widgets:Slider(sellG, "Min C$/kg", 0, 500, 0, function(v) self:Flag("sell.minPerKg", math.floor(v)) end)
-	widgets:Textbox(sellG, "Whitelist", "Kittyfish,Candy Cane", function(t) self:Flag("sell.whitelist", t) end)
-
-	local tpG = tabs:Group("Teleports", "Regions")
-	local pointBox
-	local regionBox = widgets:Dropdown(tpG, "Region", TP:Names(), "Moosewood", function(v)
-		if pointBox then pointBox.set("anchor") end
-		self._tpRegion = v
+	local auto = tabs:Group("Fishing")
+	local autoW
+	autoW = widgets:Toggle(auto, "Auto fish", false, function(on)
+		AF:Toggle()
+		if autoW.State ~= AF.State then
+			autoW.State = AF.State
+			autoW:Render()
+		end
 	end)
-	pointBox = widgets:Dropdown(tpG, "Point", TP:Points("Moosewood"), "Dock", function(v) self._tpPoint = v end)
-	widgets:Button(tpG, "Teleport", function() TP:Go(self._tpRegion or regionBox.get(), self._tpPoint) end)
-	widgets:Toggle(tpG, "Walk-style lerp", false, function(on) self:Flag("tp.lerp", on) end)
-	widgets:Dropdown(tpG, "Waypoint", { "Merchant", "Pierre", "Travelling Merchant", "Ancient Archives Anvil" }, "Merchant",
-		function(v) TP:GoWaypoint(v) end)
+	local solveW
+	solveW = widgets:Toggle(auto, "Solver", false, function(on)
+		MG:Toggle()
+		if solveW.State ~= MG.State then
+			solveW.State = MG.State
+			solveW:Render()
+		end
+	end)
+	widgets:Slider(auto, "Resilience", 0.1, 2, 0.5, function(v)
+		self:Flag("mg.resilience", v)
+	end)
+	widgets:Dropdown(auto, "Min rarity", self.Math.Rarity, "Trash", function(v)
+		self:Flag("af.minRarity", v)
+	end)
+	widgets:Toggle(auto, "Stop on fail", false, function(on)
+		self:Flag("af.stopOnFail", on)
+	end)
+	widgets:Textbox(auto, "Webhook url", self:Flag("wh.url", ""), function(v)
+		self:Flag("wh.url", v)
+		WH:Start()
+	end)
 
-	local shopG = tabs:Group("Shop", "Buying")
-	local pick
-	widgets:Dropdown(shopG, "Sort", { "price", "luck" }, "price", function(v) self._shopSort = v end)
-	widgets:Dropdown(shopG, "Item", (function()
+	local sell = tabs:Group("Selling")
+	local sellW
+	sellW = widgets:Toggle(sell, "Auto sell", false, function(on)
+		SL:Toggle()
+		if sellW.State ~= SL.State then
+			sellW.State = SL.State
+			sellW:Render()
+		end
+	end)
+	widgets:Slider(sell, "Interval", 4, 60, 12, function(v)
+		self:Flag("sell.interval", v)
+	end)
+	widgets:Dropdown(sell, "Keep above", self.Math.Rarity, "Uncommon", function(v)
+		self:Flag("sell.minRarity", v)
+	end)
+	widgets:Textbox(sell, "Whitelist (comma)", self:Flag("sell.keep", ""), function(v)
+		self:Flag("sell.keep", v)
+	end)
+
+	local shop = tabs:Group("Store")
+	widgets:Label(shop, "cash: " .. tostring(SH:Cash()))
+	local presets = (function()
 		local o = {}
 		for _, i in ipairs(SH:Sort(SH:List(), "price")) do table.insert(o, i.name) end
 		return o
-	end)(), "none", function(v) pick = v end)
-	widgets:Button(shopG, "Buy selected", function()
-		for _, i in ipairs(SH:List()) do
-			if i.name == pick then SH:Buy(i, false) return end
-		end
+	end)()
+	widgets:Dropdown(shop, "Rod", presets, presets[1], function(v)
+		self:Flag("shop.preset", v)
 	end)
-	widgets:Button(shopG, "Buy best affordable rod", function()
+	widgets:Button(shop, "Buy selected", function()
+		SH:BuyPreset(self:Flag("shop.preset", ""))
+	end)
+	widgets:Button(shop, "Equip selected", function()
+		SH:EquipPreset(self:Flag("shop.preset", ""))
+	end)
+	widgets:Button(shop, "Buy best affordable rod", function()
 		local best = SH:BestAffordable()
-		if best then SH:Buy(best, true) else notify:Push("nothing affordable", "warn") end
+		if best then SH:Buy(best, true) end
 	end)
-	for _, kind in ipairs({ "Luck", "Lure", "Resilience", "Progress" }) do
-		widgets:Button(shopG, "Buy " .. kind .. " preset", function() SH:BuyPreset(kind) end)
-	end
 
-	local espG = tabs:Group("ESP", "Categories")
+	local tp = tabs:Group("Travel")
+	local pointBox
+	widgets:Dropdown(tp, "Region", TP:Names(), "Moosewood", function(v)
+		if pointBox then pointBox.set(v) end
+	end)
+	pointBox = widgets:Dropdown(tp, "Point", { "anchor" }, "anchor", function() end)
+	widgets:Toggle(tp, "Lerp", false, function(on)
+		self:Flag("tp.lerp", on)
+	end)
+	widgets:Button(tp, "Go", function()
+		TP:Go(TP:Point(self:Flag("tp.region", "Moosewood")))
+	end)
+	widgets:Button(tp, "Land", function()
+		TP:Land()
+	end)
+
+	local espG = tabs:Group("Boxes")
+	widgets:Toggle(espG, "ESP master", false, function(on)
+		ES:Toggle()
+	end)
 	for cat in pairs(ES.Cats) do
-		widgets:Toggle(espG, cat, cat ~= "player", function(on) self:Flag("esp.on." .. cat, on) end)
+		widgets:Toggle(espG, cat, false, function(on)
+			ES:Flag("on." .. cat, on)
+		end)
+		widgets:Dropdown(espG, "colour " .. cat, { "default" }, "default", function(v)
+			ES:Colour(cat)
+		end)
 	end
-	widgets:Toggle(espG, "ESP master", false, function(on) if on then ES:Start() else ES:Stop() end end)
-	widgets:Slider(espG, "Max distance", 50, 2000, 600, function(v) self:Flag("esp.maxDistance", math.floor(v)) end)
-	widgets:Slider(espG, "FOV", 0, 360, 0, function(v) self:Flag("esp.fov", math.floor(v)) end)
-	widgets:Slider(espG, "Object cap", 20, 300, 300, function(v) self:Flag("esp.cap", math.floor(v)) end)
-
-	local miscG = tabs:Group("Misc", "Movement")
-	widgets:Toggle(miscG, "Speed", false, function(on)
-		self:Flag("misc.speedOn", on)
-		if on then MS:Speed(self:Flag("misc.speed", 40)) else self.Char:RestoreAll() end
+	widgets:Slider(espG, "Refresh", 0.1, 1, 0.25, function(v)
+		self:Flag("esp.refresh", v)
 	end)
-	widgets:Slider(miscG, "Speed value", 16, 300, 40, function(v) self:Flag("misc.speed", math.floor(v)) if self:Flag("misc.speedOn", false) then MS:Speed(math.floor(v)) end end)
-	widgets:Toggle(miscG, "Jump", false, function(on)
-		self:Flag("misc.jumpOn", on)
-		if on then MS:Jump(self:Flag("misc.jump", 90)) else self.Char:RestoreAll() end
+
+	local misc = tabs:Group("Movement")
+	widgets:Toggle(misc, "Anti-AFK", true, function(on)
+		MS:AntiAfk(on)
 	end)
-	widgets:Toggle(miscG, "Fly", false, function(on) MS:Fly(on) end)
-	widgets:Toggle(miscG, "Noclip", false, function(on) MS:Noclip(on) end)
-	widgets:Toggle(miscG, "Infinite jump", false, function(on) MS:InfJump(on) end)
-	widgets:Toggle(miscG, "Anti-AFK", true, function(on) MS:AntiAfk(on) end)
+	widgets:Toggle(misc, "Fly", false, function(on)
+		MS:Fly(on)
+	end)
+	widgets:Slider(misc, "Fly speed", 10, 200, 60, function(v)
+		self:Flag("misc.flySpeed", v)
+	end)
+	widgets:Toggle(misc, "Noclip", false, function(on)
+		MS:Noclip(on)
+	end)
+	widgets:Toggle(misc, "Hide players", false, function(on)
+		MS:HidePlayers(on)
+	end)
+	widgets:Slider(misc, "Walk speed", 16, 200, 16, function(v)
+		self:Flag("misc.speed", v)
+		MS:Reapply()
+	end)
+	widgets:Slider(misc, "Jump", 50, 300, 50, function(v)
+		self:Flag("misc.jump", v)
+		MS:Reapply()
+	end)
 
-	local sessG = tabs:Group("Misc", "Session")
-	widgets:Button(sessG, "Server hop", function() MS:Hop() end)
-	widgets:Button(sessG, "Rejoin", function() MS:Rejoin() end)
-	widgets:Button(sessG, "Auto event", function() MS:AutoEvent() end)
-	widgets:Button(sessG, "Auto quest", function() MS:AutoQuest() end)
-	widgets:Button(sessG, "Bestiary check", function() MS:Bestiary() end)
-	widgets:Toggle(sessG, "Hide players", false, function(on) MS:HidePlayers(on) end)
+	local setG = tabs:Group("Profiles")
+	local profiles = self.Config:List()
+	widgets:Dropdown(setG, "Profile", profiles, profiles[1], function(v)
+		self:Flag("cfg.preset", v)
+	end)
+	widgets:Button(setG, "Load", function()
+		self.Config:Load(self:Flag("cfg.preset", "default"))
+	end)
+	widgets:Button(setG, "Save", function()
+		self.Config:Save(self:Flag("cfg.preset", "default"))
+	end)
+	widgets:Button(setG, "New", function()
+		local name = "p" .. tostring(os.time())
+		self.Config:Save(name)
+	end)
 
-	local setG = tabs:Group("Settings", "Profiles")
-	widgets:Dropdown(setG, "Profile", self.Config:List(), self.Config.Last or "default", function(v) self.Config:LoadProfile(v) end)
-	widgets:Button(setG, "Save profile", function() self.Config:SaveProfile() notify:Push("saved", "ok") end)
-	widgets:Button(setG, "Delete profile", function() self.Config:DeleteProfile(self.Config.Last) end)
+	local hookG = tabs:Group("Webhook")
+	widgets:Textbox(hookG, "url", self:Flag("wh.url", ""), function(v)
+		self:Flag("wh.url", v)
+	end)
+	widgets:Button(hookG, "Test", function()
+		WH:Post({ content = "fisch hub online" })
+	end)
 
-	local hookG = tabs:Group("Settings", "Webhook")
-	widgets:Textbox(hookG, "URL", self:Flag("wh.url", ""), function(t) self:Flag("wh.url", t) end)
-	widgets:Dropdown(hookG, "Min rarity", self.Math.Rarity, "Rare", function(v) self:Flag("wh.minRarity", v) end)
-	widgets:Toggle(hookG, "Webhook on", false, function(on) if on then WH:Start() else WH:Stop() end end)
-	widgets:Button(hookG, "Test webhook", function() WH:Test() end)
-	widgets:Button(hookG, "Unload", function() self:Unload() end, win:Theme().error)
-
-	MS:AntiAfk(true)
-	notify:Push(("loaded %s"):format(self.Version), "ok")
+	tabs:Select("Main")
+	MS:Start()
+	self:Notify("Hub", "loaded 1.4.3", "ok")
 end
 
+function Hub:Unload()
+	self.Dead = true
+	for _, mod in pairs(self.Mods) do
+		if mod.Stop then pcall(mod.Stop, mod) end
+	end
+	for _, conn in ipairs(self.Connections) do
+		pcall(function() conn:Disconnect() end)
+	end
+	for _, rec in ipairs(self.Threads) do
+		pcall(self.Kill, self, rec)
+	end
+	if self.UI then pcall(self.UI.Destroy, self.UI) end
+	local n = self:Require("modules/util/notify")
+	if n then pcall(n.Stop, n) end
+	if _G.FischHub == self then _G.FischHub = nil end
+end
+
+function Hub:Boot()
+	if self.Dead then return end
+	self.Char = self:Require("core/char")
+	self.Remote = self:Require("core/remote")
+	self.Config = self:Require("core/config")
+	self.Math = self:Require("core/math")
+
+	for _, path in ipairs({
+		"core/char", "core/remote", "core/config", "core/math",
+		"modules/util/notify", "modules/ui/widgets", "modules/ui/tabs", "modules/ui/window",
+		"modules/autofish", "modules/minigame", "modules/sell", "modules/teleport",
+		"modules/esp", "modules/shop", "modules/misc", "modules/webhook",
+	}) do
+		local mod = self:Require(path)
+		if mod and mod.Start and not CORE[path] and not path:match("^modules/") then
+			local ok, err = pcall(mod.Start, mod)
+			if not ok then self:Warn("start " .. path, tostring(err)) end
+		end
+	end
+
+	-- core modules need starting explicitly (they were skipped above)
+	for _, path in ipairs({ "core/char", "core/remote", "core/config", "core/math" }) do
+		local mod = self:Require(path)
+		if mod and mod.Start then
+			local ok, err = pcall(mod.Start, mod)
+			if not ok then self:Warn("start " .. path, tostring(err)) end
+		end
+	end
+
+	self:BuildUI()
+end
+
+_G.FischHub = Hub
 Hub:Boot()
 return Hub
